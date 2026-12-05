@@ -10,7 +10,7 @@ case "${1:-}" in
         ;;
     ''|--autoselect|-a|--generate|-g|--youtube|-yt|--discord|-dc|\
     --discord-voice|-dv|--voice|--doh-fix|--ports|-p|--quic|-q|--restart|-r|\
-    --update-zapret|-uz|--update-all|-ua|--update|-u)
+    --blockcheck|-bc|--update-zapret|-uz|--update-all|-ua|--update|-u)
         if [ "$(id -u 2>/dev/null)" != "0" ]; then
             printf "Ошибка: эта операция Zapret2-Manager требует прав root!\n" >&2
             printf "Запустите команду через sudo или войдите под учетной записью root.\n" >&2
@@ -67,6 +67,7 @@ for _mod in \
     "${Z2M_DIR}/modules/dns.sh" \
     "${Z2M_DIR}/modules/discord_fix.sh" \
     "${Z2M_DIR}/modules/ports.sh" \
+    "${Z2M_DIR}/modules/blockcheck.sh" \
     "${Z2M_DIR}/modules/updater.sh"
 do
     if [ -f "${_mod}" ]; then
@@ -403,6 +404,7 @@ main_menu() {
         printf "  %b8.%b %bДиагностика сети и блокировок%b %b(проверка DPI RST/Freeze, вердикты)%b\n" "${BOLD}" "${NC}" "${CYAN}" "${NC}" "${DGRAY}" "${NC}"
         printf "  %b9.%b %bСинхронизация файлов и блобов%b %b(копирование fake-блобов в /opt/zapret2)%b\n" "${BOLD}" "${NC}" "${DGRAY}" "${NC}" "${DGRAY}" "${NC}"
         printf " %b10.%b %bЦентр обновлений%b             %b(проверка и обновление Zapret2 и Z2-Manager)%b\n" "${BOLD}" "${NC}" "${DGRAY}" "${NC}" "${DGRAY}" "${NC}"
+        printf " %b11.%b %bДля опытных: BlockCheck2%b      %b(глубокий тест DPI с остановкой службы)%b\n" "${BOLD}" "${NC}" "${MAGENTA}" "${NC}" "${DGRAY}" "${NC}"
         printf "  %b0.%b Выход\n\n" "${BOLD}" "${NC}"
 
         local choice
@@ -442,6 +444,9 @@ main_menu() {
                 ;;
             10|u|U)
                 run_updates_menu
+                ;;
+            11|bc|BC)
+                run_blockcheck_menu
                 ;;
             0|q|Q)
                 echo ""
@@ -526,6 +531,11 @@ case "$1" in
         run_diagnostics
         exit $?
         ;;
+    --blockcheck|-bc)
+        z2m_bootstrap
+        run_blockcheck_menu
+        exit $?
+        ;;
     --restart|-r)
         zapret_restart
         exit $?
@@ -570,6 +580,7 @@ case "$1" in
         printf "  z2m -p  | --ports                Настройка перехватываемых портов TCP / UDP\n"
         printf "  z2m -q  | --quic                 Переключение блокировки QUIC (ускорение YouTube)\n"
         printf "  z2m -d  | --diagnostics          Диагностика доступности сервисов и DPI\n"
+        printf "  z2m -bc | --blockcheck           BlockCheck2: глубокий тест DPI (для опытных)\n"
         printf "  z2m -u  | --update               Центр обновлений (интерактивное меню)\n"
         printf "  z2m -uz | --update-zapret       Обновление пакета Zapret2 до актуальной версии\n"
         printf "  z2m -cu | -c | --check-update    Быстрая проверка доступных обновлений\n"

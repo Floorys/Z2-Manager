@@ -298,6 +298,70 @@ generator_prefers_video_candidate() (
 check "generator does not pick a candidate whose page works but video does not" generator_prefers_video_candidate
 
 # ---------------------------------------------------------------------------
+# BlockCheck2 integration (advanced menu)
+# ---------------------------------------------------------------------------
+
+blockcheck_path_finds_package_script() (
+    fixture
+    : > "${ZAPRET2_DIR}/blockcheck2.sh"
+    mkdir -p "${ZAPRET2_DIR}/blockcheck2.d" "${ZAPRET2_DIR}/common"
+    : > "${ZAPRET2_DIR}/common/base.sh"
+    [ "$(blockcheck_path)" = "${ZAPRET2_DIR}/blockcheck2.sh" ] && blockcheck_ready
+)
+check "BlockCheck2 is discovered in the zapret2 package with its dependencies" blockcheck_path_finds_package_script
+
+blockcheck_missing_deps_reported() (
+    fixture
+    : > "${ZAPRET2_DIR}/blockcheck2.sh"
+    [ "$(blockcheck_path)" = "${ZAPRET2_DIR}/blockcheck2.sh" ] || return 1
+    blockcheck_ready && return 1
+    blockcheck_missing_reason | grep -q "blockcheck2.d"
+)
+check "BlockCheck2 without test definitions is reported instead of run" blockcheck_missing_deps_reported
+
+blockcheck_domain_filter() (
+    blockcheck_valid_domains "www.youtube.com discord.com" &&
+        blockcheck_valid_domains "rutracker.org/forum/index.php" &&
+        ! blockcheck_valid_domains "evil; rm -rf /" &&
+        ! blockcheck_valid_domains 'a$(id)'
+)
+check "BlockCheck2 target domains reject shell metacharacters" blockcheck_domain_filter
+
+blockcheck_reads_strategy_lines() (
+    fixture
+    printf '%s\n' \
+        'pktws_check_https_tls12: nfqws2 strategy for ipv4 www.youtube.com not found' \
+        '!!!!! pktws_check_https_tls12: working strategy found for ipv4 www.youtube.com : nfqws2 --lua-desync=fake:blob=tls_google:repeats=6 !!!!!' \
+        > "${CASE_DIR}/bc.log"
+    blockcheck_found_strategies "${CASE_DIR}/bc.log" | grep -q -- '--lua-desync=fake:blob=tls_google'
+)
+check "BlockCheck2 report exposes the working strategy lines" blockcheck_reads_strategy_lines
+
+blockcheck_worker_propagates_failure() (
+    fixture
+    BLOCKCHECK_LOG="${CASE_DIR}/bc.log"
+    mkdir -p "${ZAPRET2_DIR}/blockcheck2.d" "${ZAPRET2_DIR}/common"
+    : > "${ZAPRET2_DIR}/common/base.sh"
+    printf '#!/bin/sh\necho fake blockcheck\nexit 7\n' > "${ZAPRET2_DIR}/blockcheck2.sh"
+    ! blockcheck_worker "www.youtube.com" "quick" >/dev/null 2>&1 || return 1
+    [ -s "${CASE_DIR}/bc.log" ]
+)
+check "BlockCheck2 failure code is not masked by the log redirect" blockcheck_worker_propagates_failure
+
+blockcheck_menu_restores_service() (
+    fixture
+    BLOCKCHECK_LOG="${CASE_DIR}/bc.log"
+    Z2M_NONINTERACTIVE=1
+    mkdir -p "${ZAPRET2_DIR}/blockcheck2.d" "${ZAPRET2_DIR}/common"
+    : > "${ZAPRET2_DIR}/common/base.sh"
+    printf '#!/bin/sh\necho "!!!!! pktws: working strategy found for ipv4 x : nfqws2 --lua-desync=fake !!!!!"\necho done\n' \
+        > "${ZAPRET2_DIR}/blockcheck2.sh"
+    run_blockcheck_menu >/dev/null 2>&1 || return 1
+    [ "$(cat "${CASE_DIR}/status")" = running ] && grep -q 'done' "${CASE_DIR}/bc.log"
+)
+check "BlockCheck2 menu stops zapret2, runs the test and restores the service" blockcheck_menu_restores_service
+
+# ---------------------------------------------------------------------------
 # Concurrent probing engine
 # ---------------------------------------------------------------------------
 
