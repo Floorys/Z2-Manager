@@ -159,10 +159,10 @@ run_discord_fix_menu() {
         printf '  1. Установить / обновить фикс\n  2. Проверить связь\n  3. Посмотреть скрипт #50\n  4. Удалить фикс и восстановить прежний скрипт\n  0. Назад\n'
         choice=$(tui_prompt "Выберите действие" "0")
         case "${choice}" in
-            1) discord_fix_apply ;;
+            1) discord_fix_apply || tui_pause ;;
             2) discord_fix_check_connection ;;
             3) [ ! -f "${CUSTOM_SCRIPT_50}" ] || cat "${CUSTOM_SCRIPT_50}"; tui_pause ;;
-            4) discord_fix_remove ;;
+            4) discord_fix_remove || tui_pause ;;
             0) return 0 ;;
             *) tui_warn "Неверный пункт меню." ;;
         esac

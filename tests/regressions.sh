@@ -145,6 +145,7 @@ selector_fixture() {
     CATALOG_COUNT=1
     catalog_get_name() { echo candidate; }
     catalog_get_opt() { echo candidate; }
+    probe_youtube_video() { echo '1 262144 800'; }
     probe_host_list() {
         if grep -q 'NFQWS2_OPT="original"' "${ZAPRET2_CONFIG}"; then
             echo '0 1 0 5'
@@ -163,6 +164,7 @@ generator_fixture() {
     combo_build_args() { echo "pair:$1:$2"; }
     probe_http_reach() { return 0; }
     probe_fast_tls() { return 0; }
+    probe_youtube_video() { echo '1 262144 800'; }
     probe_host_list() {
         if grep -q 'NFQWS2_OPT="original"' "${ZAPRET2_CONFIG}"; then
             echo '0 3 0 15'
@@ -221,6 +223,19 @@ for mode in run_strategy_autoselect run_test_youtube_only run_test_discord_only;
     check "${mode}: equal result keeps baseline by default" selector_keeps_baseline 10 "${mode}"
 done
 
+selector_scores_video_stream() (
+    fixture
+    probe_host_list() { echo '3 3 15 15'; }
+    probe_youtube_video() { echo '1 262144 800'; }
+    local out
+    out=$(catalog_measure "www.youtube.com")
+    [ "$(echo "${out}" | awk '{print $1, $2, $3, $4}')" = "7 7 35 35" ] || return 1
+    probe_youtube_video() { echo '0 1024 8'; }
+    out=$(catalog_measure "www.youtube.com")
+    [ "$(echo "${out}" | awk '{print $1, $2, $3, $4, $5}')" = "6 7 30 35 0" ]
+)
+check "catalog counts a playable stream as a full check and a throttled one as a failure" selector_scores_video_stream
+
 generator_fallback() (
     fixture
     generator_fixture
@@ -263,6 +278,24 @@ generator_all_pairs() (
         [ "$(cat "${CASE_DIR}/restarts")" -eq 13 ]
 )
 check "generator tests all nine pairs including the third Discord candidate" generator_all_pairs
+
+generator_prefers_video_candidate() (
+    fixture
+    generator_fixture
+    CANDIDATES_COUNT=2
+    get_candidate_tls() { echo "c$1"; }
+    combo_build_single_test_args() { echo "$1"; }
+    # Both candidates open the page; only c2 actually streams video.
+    probe_youtube_video() {
+        case "$(zapret_get_opt)" in
+            *c2*) echo '1 262144 800' ;;
+            *) echo '0 0 0' ;;
+        esac
+    }
+    run_strategy_generator >/dev/null 2>&1 &&
+        [ "$(zapret_get_opt)" = "pair:c2:c2" ]
+)
+check "generator does not pick a candidate whose page works but video does not" generator_prefers_video_candidate
 
 # ---------------------------------------------------------------------------
 # Concurrent probing engine
@@ -315,6 +348,28 @@ probe_lists_two_concurrent() (
         [ "$(echo "${out}" | sed -n 2p)" = "1 1 5 5" ]
 )
 check "probe_lists2 measures two host lists concurrently" probe_lists_two_concurrent
+
+video_probe_requires_stream() (
+    Z2M_TMP="${TMP_ROOT}/runtime"
+    Z2M_VIDEO_BYTES=262144 Z2M_VIDEO_MIN_KBPS=100
+    curl() {
+        case "$*" in
+            *videoplayback*)
+                printf '%s %s %s' "${CASE_HTTP:-206}" "${CASE_BYTES:-262144}" "${CASE_SPEED:-204800}" ;;
+            *)
+                printf '%s' '..."url":"https:\/\/rr1---sn-x.googlevideo.com\/videoplayback?abc=1\u0026range=0-1","x":1...' ;;
+        esac
+    }
+    CASE_HTTP=206 CASE_BYTES=262144 CASE_SPEED=204800
+    [ "$(probe_youtube_video)" = "1 262144 200" ] || return 1
+    CASE_HTTP=206 CASE_BYTES=102400 CASE_SPEED=8192
+    [ "$(probe_youtube_video)" = "0 102400 8" ] || return 1
+    CASE_HTTP=403 CASE_BYTES=0 CASE_SPEED=0
+    [ "$(probe_youtube_video)" = "0 0 0" ] || return 1
+    CASE_HTTP=206 CASE_BYTES=262144 CASE_SPEED=0
+    [ "$(probe_youtube_video)" = "0 262144 0" ]
+)
+check "video probe needs a complete, fast stream rather than a reachable page" video_probe_requires_stream
 
 discord_does_not_delete_foreign() (
     fixture
@@ -546,7 +601,7 @@ test_quic_block_toggle() (
         case "$1" in
             get)
                 local match
-                match=$(grep "^$2=" "${uci_state}" 2>/dev/null | head -n 1) || return 1
+                match=$(awk -v k="$2=" 'index($0, k) == 1 { print; exit }' "${uci_state}" 2>/dev/null)
                 [ -n "${match}" ] || return 1
                 printf '%s\n' "${match#*=}"
                 ;;
@@ -554,13 +609,13 @@ test_quic_block_toggle() (
                 local pair="$2"
                 local key="${pair%%=*}"
                 local val="${pair#*=}"
-                grep -v "^${key}=" "${uci_state}" > "${uci_state}.tmp" 2>/dev/null || :
+                awk -v k="${key}=" 'index($0, k) != 1' "${uci_state}" > "${uci_state}.tmp" 2>/dev/null || :
                 printf "%s=%s\n" "${key}" "${val}" >> "${uci_state}.tmp"
                 mv "${uci_state}.tmp" "${uci_state}"
                 ;;
             delete)
                 local key="$2"
-                grep -v "^${key}" "${uci_state}" > "${uci_state}.tmp" 2>/dev/null || :
+                awk -v k="${key}" 'index($0, k) != 1' "${uci_state}" > "${uci_state}.tmp" 2>/dev/null || :
                 mv "${uci_state}.tmp" "${uci_state}"
                 ;;
             commit) return 0 ;;
@@ -581,9 +636,151 @@ test_quic_block_toggle() (
     quic_is_blocked && return 1
     grep -q "firewall.block_quic" "${uci_state}" && return 1
 
-    return 0
+    # Unnamed rule at index 0 must not stop scanning later rules
+    printf 'firewall.@rule[0]=rule\nfirewall.@rule[1]=rule\nfirewall.@rule[1].name=Block-QUIC\nfirewall.@rule[1].target=REJECT\n' > "${uci_state}"
+    quic_is_blocked || return 1
+    quic_block_disable || return 1
+    ! quic_is_blocked
 )
 check "quic_block_enable and disable correctly manage firewall rule via UCI" test_quic_block_toggle
+
+flat_config_ignores_uci_when_missing() (
+    fixture
+    uci() { echo "wrong-uci-value"; }
+    printf 'NFQWS2_OPT="flat-opt"\nNFQWS2_PORTS_TCP="80,8443"\nNFQWS2_PORTS_UDP="443,9000"\n' > "${ZAPRET2_CONFIG}"
+    [ "$(zapret_get_opt)" = "flat-opt" ] &&
+        [ "$(zapret_get_ports_tcp)" = "80,8443" ] &&
+        [ "$(zapret_get_ports_udp)" = "443,9000" ]
+)
+check "flat config readers ignore uci when UCI_CONFIG does not exist" flat_config_ignores_uci_when_missing
+
+generator_youtube_dynamic_max() (
+    fixture
+    generator_fixture
+    CANDIDATES_COUNT=2
+    DISCORD_PROBE_HOSTS="d1 d2 d3"
+    YOUTUBE_PROBE_HOSTS="y1 y2 y3 y4"
+    get_candidate_tls() { echo "c$1"; }
+    combo_build_single_test_args() { echo "$1"; }
+    probe_http_reach() {
+        # c1 fails y4 (6/8 YouTube), c2 passes all 4/4 YouTube (8/8)
+        if grep -q 'NFQWS2_OPT="c1"' "${ZAPRET2_CONFIG}" && [ "$1" = "y4" ]; then
+            return 1
+        fi
+        return 0
+    }
+    probe_fast_tls() { probe_http_reach "$1"; }
+    run_strategy_generator >/dev/null 2>&1 &&
+        [ "$(zapret_get_opt)" = "pair:c2:c2" ]
+)
+check "generator Pass 1 uses dynamic YouTube host count before claiming 100%" generator_youtube_dynamic_max
+
+dns_preserves_split_servers() (
+    fixture
+    local list="/ru/77.88.8.8 /su/77.88.8.1 127.0.0.1#5054"
+    : > "${CASE_DIR}/dns-writes"
+    uci() {
+        [ "${1:-}" != -q ] || shift
+        case "$1" in
+            get) printf '%s\n' "${list}" ;;
+            delete) list="" ;;
+            add_list)
+                printf '%s\n' "${2#*=}" >> "${CASE_DIR}/dns-writes"
+                ;;
+            *) return 1 ;;
+        esac
+    }
+    dns_set_dnsmasq_servers 1 "127.0.0.1#5053" || return 1
+    grep -Fxq '/ru/77.88.8.8' "${CASE_DIR}/dns-writes" &&
+        grep -Fxq '/su/77.88.8.1' "${CASE_DIR}/dns-writes" &&
+        grep -Fxq '127.0.0.1#5053' "${CASE_DIR}/dns-writes" &&
+        ! grep -Fxq '127.0.0.1#5054' "${CASE_DIR}/dns-writes"
+)
+check "dns_set_dnsmasq_servers preserves split-DNS entries while updating upstreams" dns_preserves_split_servers
+
+update_all_no_exec() (
+    fixture
+    zapret_run_update() { return 0; }
+    run_self_update() {
+        [ "${1:-}" = "--no-exec" ]
+    }
+    run_update_all >/dev/null 2>&1
+)
+check "run_update_all invokes run_self_update with --no-exec" update_all_no_exec
+
+tui_pad_utf8_width() (
+    local a b
+    a=$(tui_pad "Комбо" 10)
+    b=$(tui_pad "Hello" 10)
+    [ "$(printf '%s' "${a}" | LC_ALL=C awk '{gsub(/[\200-\277]/,""); print length($0)}')" -eq 10 ] &&
+        [ "$(printf '%s' "${b}" | LC_ALL=C awk '{gsub(/[\200-\277]/,""); print length($0)}')" -eq 10 ]
+)
+check "tui_pad aligns Cyrillic and ASCII strings to identical character width" tui_pad_utf8_width
+
+doh_fix_auto_and_lifecycle() (
+    fixture
+    uci() {
+        case "$1" in
+            show)
+                printf "https-dns-proxy.@https-dns-proxy[0]=https-dns-proxy\n"
+                printf "https-dns-proxy.@https-dns-proxy[0].resolver_url='https://dns.malw.link/dns-query'\n"
+                printf "https-dns-proxy.@https-dns-proxy[1].url_prefix='https://dns.comss.one:443/dns-query'\n"
+                ;;
+            *) return 1 ;;
+        esac
+    }
+    local base_opt
+    base_opt=$(combo_build_args safe safe) || return 1
+    zapret_set_opt "${base_opt}" >/dev/null 2>&1 || return 1
+
+    # Enable auto DoH fix: detects malw.link and comss.one from UCI
+    doh_fix_apply auto >/dev/null 2>&1 || return 1
+    [ "$(doh_fix_get_mode)" = "auto" ] || return 1
+    local opt1
+    opt1=$(zapret_get_opt)
+    echo "${opt1}" | grep -Fq -- '--hostlist-domains=dns.malw.link,dns.comss.one' || return 1
+    echo "${opt1}" | grep -Fq -- 'hostfakesplit:host=common.dot.dns.yandex.net:midhost=midsld:badsum:tcp_ack=-66000' || return 1
+
+    # Switch to all: replaces DoH profile idempotently (no duplicate --hostlist-domains)
+    doh_fix_apply all >/dev/null 2>&1 || return 1
+    [ "$(doh_fix_get_mode)" = "all" ] || return 1
+    local opt2 count
+    opt2=$(zapret_get_opt)
+    count=$(printf '%s\n' "${opt2}" | grep -o -- '--hostlist-domains=' | wc -l | tr -d ' ')
+    [ "${count}" -eq 1 ] || return 1
+    echo "${opt2}" | grep -Fq -- 'xbox-dns.ru' || return 1
+    combo_build_args safe safe | grep -Fq -- '--hostlist-domains=' || return 1
+
+    # Remove DoH fix: restores original profiles without DoH rule
+    doh_fix_remove >/dev/null 2>&1 || return 1
+    [ "$(doh_fix_get_mode)" = "off" ] || return 1
+    [ "$(zapret_get_opt)" = "${base_opt}" ]
+)
+check "DoH fix auto-detects UCI resolvers, updates idempotently, and removes cleanly" doh_fix_auto_and_lifecycle
+
+doh_fix_rollback_on_failure() (
+    fixture
+    uci() {
+        case "$1" in
+            show) printf "https-dns-proxy.@https-dns-proxy[0].resolver_url='https://dns.quad9.net/dns-query'\n" ;;
+            *) return 1 ;;
+        esac
+    }
+    FAIL_RESTART=1
+    ! doh_fix_apply auto >/dev/null 2>&1 || return 1
+    [ "$(doh_fix_get_mode)" = "off" ] &&
+        cmp -s "${ZAPRET2_CONFIG}" "${CASE_DIR}/original"
+)
+check "DoH fix rolls back state file and config when restart fails" doh_fix_rollback_on_failure
+
+z2m_remote_version_check() (
+    fixture
+    zapret_get_installed_version() { echo "1.0.8"; }
+    zapret_get_latest_version() { echo "1.0.8"; }
+    z2m_get_latest_version() { echo "9.9.9"; }
+    run_check_updates_cli | grep -Fq "Доступно обновление до v9.9.9!"
+)
+check "run_check_updates_cli detects newer Z2-Manager version on GitHub" z2m_remote_version_check
 
 shell_syntax() {
     find "${ROOT}" -name '*.sh' -exec sh -n {} \; > "${TMP_ROOT}/syntax-log" 2>&1

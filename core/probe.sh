@@ -19,8 +19,10 @@ probe_get_host_category() {
     local h="$1"
     case "${h}" in
         www.youtube.com)    echo "YouTube (Web)" ;;
-        googlevideo.com|redirector.googlevideo.com) echo "YouTube (Видео)" ;;
+        googlevideo.com|redirector.googlevideo.com|manifest.googlevideo.com) echo "YouTube (Видео)" ;;
+        youtubei.googleapis.com) echo "YouTube (API)" ;;
         i.ytimg.com)        echo "YouTube (Превью)" ;;
+        yt3.ggpht.com)      echo "YouTube (Аватарки)" ;;
         discord.com)        echo "Discord (Web)" ;;
         gateway.discord.gg) echo "Discord (Голос/GW)" ;;
         cdn.discordapp.com) echo "Discord (Медиа)" ;;
@@ -169,43 +171,11 @@ probe_tls12() {
     return 1
 }
 
-# TLS 1.3 probe
-probe_tls13() {
-    local host="$1"
-    local port="${2:-443}"
-    local timeout="${3:-${Z2M_PROBE_TIMEOUT:-2}}"
-
-    if command -v curl >/dev/null 2>&1; then
-        probe_curl_request "${host}" "${port}" "${timeout}" "--tlsv1.3"
-        return $?
-    elif command -v openssl >/dev/null 2>&1; then
-        printf "" | openssl s_client -servername "${host}" -connect "${host}:${port}" \
-            -tls1_3 2>&1 | grep -q "CONNECTED" && return 0
-    fi
-    return 1
-}
-
 # Primary HTTP Reachability Check
 probe_http_reach() {
     local host="$1"
     local timeout="${2:-2}"
     probe_fast_tls "${host}" 443 "${timeout}"
-}
-
-# 3-signal probe of a single host for scoring
-probe_host() {
-    local host="$1"
-    local s_tls12=0
-    local s_tls13=0
-
-    if probe_fast_tls "${host}" 443 2; then
-        echo "1 1 1 5"
-    else
-        probe_tls13 "${host}" 443 2 && s_tls13=1
-        probe_tls12 "${host}" 443 2 && s_tls12=1
-        local score=$(( s_tls12 + s_tls13 ))
-        echo "${s_tls12} ${s_tls13} 0 ${score}"
-    fi
 }
 
 # ==============================================================================
@@ -295,6 +265,57 @@ probe_host_list() {
     local res
     res=$(probe_hosts_count "$@")
     echo "${res} $(( ${res%% *} * 5 )) $(( ${res##* } * 5 ))"
+}
+
+# ==============================================================================
+# Real YouTube playback probe
+# A reachable watch page or CDN root proves nothing: ISPs shape the video
+# stream itself, so the only honest check is downloading a block of an actual
+# videoplayback response and measuring how much of it arrives.
+# Prints: "<0|1> <bytes> <KB/s>"; 1 only when size and speed thresholds pass.
+# ==============================================================================
+probe_youtube_video() {
+    local id="${1:-${Z2M_VIDEO_ID}}" url stats
+    command -v curl >/dev/null 2>&1 || { echo "0 0 0"; return 1; }
+
+    # Optional bind interface, kept as real arguments (never a split string).
+    set --
+    [ -z "${CURL_INTERFACE:-}" ] || set -- --interface "${CURL_INTERFACE}"
+
+    # The signed stream URL sits in the player response as JSON: escaped
+    # slashes and & as \u0026, all on one long line. De-escape, then take the
+    # last quoted videoplayback URL of that line.
+    url=$(curl -sS -L -m 6 -A "${BROWSER_UA}" "$@" \
+        "https://www.youtube.com/watch?v=${id}&bpctr=9999999999&has_verified=1" 2>/dev/null \
+        | tr -d '\r' \
+        | sed 's|\\u0026|\&|g; s|\\/|/|g' \
+        | sed -n 's|.*"\(https://[^"]*googlevideo\.com/videoplayback[^"]*\)".*|\1|p' \
+        | head -n 1)
+    case "${url}" in
+        https://*) ;;
+        *) echo "0 0 0"; return 1 ;;
+    esac
+
+    # Partial GET only: the probe must not download more than the gate needs.
+    stats=$(curl -sS -L -m "${Z2M_VIDEO_TIMEOUT}" -A "${BROWSER_UA}" "$@" \
+        --range "0-$(( Z2M_VIDEO_BYTES - 1 ))" -o /dev/null \
+        -w '%{http_code} %{size_download} %{speed_download}' \
+        "${url}" 2>/dev/null)
+    local code bytes kbps
+    code=$(printf '%s\n' "${stats}" | awk '{print int($1) + 0}')
+    bytes=$(printf '%s\n' "${stats}" | awk '{print int($2) + 0}')
+    kbps=$(printf '%s\n' "${stats}" | awk '{print int($3 / 1024) + 0}')
+
+    case "${code}" in
+        200|206) ;;
+        *) echo "0 ${bytes} ${kbps}"; return 1 ;;
+    esac
+    if [ "${bytes}" -lt "${Z2M_VIDEO_BYTES}" ] || [ "${kbps}" -lt "${Z2M_VIDEO_MIN_KBPS}" ]; then
+        echo "0 ${bytes} ${kbps}"
+        return 1
+    fi
+    echo "1 ${bytes} ${kbps}"
+    return 0
 }
 
 # Probe two host lists concurrently; prints two "weighted" result lines

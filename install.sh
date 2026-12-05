@@ -237,7 +237,11 @@ if [ -f "${SCRIPT_SOURCE_DIR}/zapret2-manager.sh" ]; then
     # Локальная установка из папки репозитория
     printf "%b\n" "${CYAN}Копируем файлы в ${INSTALL_DIR}...${NC}"
     mkdir -p "${INSTALL_DIR}"
-    cp -rf "${SCRIPT_SOURCE_DIR}/"* "${INSTALL_DIR}/"
+    if [ "${SCRIPT_SOURCE_DIR}" != "${INSTALL_DIR}" ]; then
+        rm -rf "${INSTALL_DIR}/core" "${INSTALL_DIR}/modules" "${INSTALL_DIR}/strategies" \
+            "${INSTALL_DIR}/templates" "${INSTALL_DIR}/tests" "${INSTALL_DIR}/test_trap.sh" 2>/dev/null
+        cp -rf "${SCRIPT_SOURCE_DIR}/"* "${INSTALL_DIR}/"
+    fi
 else
     # Загрузка и распаковка с GitHub (Floorys/Z2-Manager)
     DOWNLOAD_TAR="${TMP_WORK_DIR}/z2m_repo.tar.gz"
@@ -267,6 +271,8 @@ else
     fi
 
     mkdir -p "${INSTALL_DIR}"
+    rm -rf "${INSTALL_DIR}/core" "${INSTALL_DIR}/modules" "${INSTALL_DIR}/strategies" \
+        "${INSTALL_DIR}/templates" "${INSTALL_DIR}/tests" "${INSTALL_DIR}/test_trap.sh" 2>/dev/null
     cp -rf "${EXTRACTED_DIR}/"* "${INSTALL_DIR}/"
 fi
 

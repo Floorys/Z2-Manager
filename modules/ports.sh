@@ -18,8 +18,8 @@ quic_is_blocked() {
     fi
     local i=0 name
     while [ "${i}" -lt 50 ]; do
-        name=$(uci -q get "firewall.@rule[${i}].name") || break
-        [ -z "${name}" ] && break
+        uci -q get "firewall.@rule[${i}]" >/dev/null 2>&1 || break
+        name=$(uci -q get "firewall.@rule[${i}].name")
         if [ "${name}" = "Block-QUIC" ]; then
             tgt=$(uci -q get "firewall.@rule[${i}].target")
             if [ "${tgt}" = "REJECT" ] || [ "${tgt}" = "DROP" ]; then
@@ -57,8 +57,8 @@ quic_block_disable() {
     fi
     local i=0 name
     while [ "${i}" -lt 50 ]; do
-        name=$(uci -q get "firewall.@rule[${i}].name") || break
-        [ -z "${name}" ] && break
+        uci -q get "firewall.@rule[${i}]" >/dev/null 2>&1 || break
+        name=$(uci -q get "firewall.@rule[${i}].name")
         if [ "${name}" = "Block-QUIC" ]; then
             uci delete "firewall.@rule[${i}]"
             changed=1

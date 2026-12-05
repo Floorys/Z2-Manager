@@ -26,12 +26,13 @@ strategy_generator_worker() {
     tui_header "Генератор персональной стратегии (Asterlike Two-Pass Generator)"
 
     tui_info "Этот режим подбирает уникальную связку десинка:"
-    tui_info "1. Замер baseline: проверка текущей стратегии тем же набором проб."
+    tui_info "1. Проверка текущей стратегии (чтобы не ухудшить работающий обход)."
     tui_info "2. Pass 1: перебор кандидатов раздельно для Discord и YouTube (с повторами)."
     tui_info "3. Pass 2: совместное тестирование лучших пар с учетом Gateway Discord."
     echo ""
 
     tui_info "Тестирование доступности выполняется напрямую с роутера (протоколы TCP/TLS)."
+    tui_info "YouTube дополнительно проверяется реальным потоком: качается ${Z2M_VIDEO_BYTES} байт видео, порог ${Z2M_VIDEO_MIN_KBPS} КБ/с."
     if [ -n "${CURL_INTERFACE:-}" ]; then
         tui_info "Используется сетевой интерфейс: ${CURL_INTERFACE}"
     fi
@@ -57,7 +58,7 @@ strategy_generator_worker() {
     tui_info "Исходная конфигурация сохранена."
 
     # Baseline measurement of the current strategy using the exact same probe suite
-    tui_info "Замер текущей конфигурации (baseline) перед поиском..."
+    tui_info "Проверка вашей текущей стратегии перед поиском..."
     local base_d_score=0 base_y_score=0
     local base_min=0 base_sum=0
     local b_d_max=0 b_y_max=0
@@ -68,6 +69,11 @@ strategy_generator_worker() {
     b1=$(probe_lists2 "${DISCORD_PROBE_HOSTS}" "${YOUTUBE_PROBE_HOSTS}")
     sleep "${Z2M_PROBE_REPEAT_DELAY:-1}"
     b2=$(probe_lists2 "${DISCORD_PROBE_HOSTS}" "${YOUTUBE_PROBE_HOSTS}")
+
+    local base_video base_v_ok base_v_kbps
+    base_video=$(probe_youtube_video)
+    base_v_ok=$(echo "${base_video}" | awk '{print $1 + 0}')
+    base_v_kbps=$(echo "${base_video}" | awk '{print $3 + 0}')
 
     local b_cd1 b_cd2 b_cy1 b_cy2
     b_cd1=$(echo "${b1}" | sed -n 1p)
@@ -88,9 +94,10 @@ strategy_generator_worker() {
     b_cy_m2=$(echo "${b_cy2}" | awk '{print $4 + 0}')
 
     base_d_score=$(( b_cd_s1 + b_cd_s2 ))
-    base_y_score=$(( b_cy_s1 + b_cy_s2 ))
+    # The video stream is the fifth YouTube check on the same weighted scale.
+    base_y_score=$(( b_cy_s1 + b_cy_s2 + base_v_ok * 5 ))
     b_d_max=$(( b_cd_m1 + b_cd_m2 ))
-    b_y_max=$(( b_cy_m1 + b_cy_m2 ))
+    b_y_max=$(( b_cy_m1 + b_cy_m2 + 5 ))
 
     if [ "${base_d_score}" -le "${base_y_score}" ]; then
         base_min="${base_d_score}"
@@ -98,7 +105,12 @@ strategy_generator_worker() {
         base_min="${base_y_score}"
     fi
     base_sum=$(( base_d_score + base_y_score ))
-    tui_info "Baseline: Discord: ${base_d_score}/${b_d_max}, YouTube: ${base_y_score}/${b_y_max} (Min: ${base_min}, Sum: ${base_sum})"
+    tui_info "Текущая стратегия: Discord $(( base_d_score / 5 ))/$(( b_d_max / 5 )), YouTube $(( base_y_score / 5 ))/$(( b_y_max / 5 ))"
+    if [ "${base_v_ok}" -eq 1 ]; then
+        tui_success "Видео YouTube: поток идёт (${base_v_kbps} КБ/с)."
+    else
+        tui_warn "Видео YouTube: поток НЕ идёт (${base_v_kbps} КБ/с) — сайт открывается, ролик нет."
+    fi
     echo ""
 
     tui_info "Запуск Pass 1: тестирование ${CANDIDATES_COUNT} десинк-бандлов (по 2 повтора)..."
@@ -108,12 +120,17 @@ strategy_generator_worker() {
     local t_start
     t_start=$(date +%s)
 
-    printf "%b%-4s %-32s %-12s %-12s %-8s%b\n" "${BOLD}" "№" "Кандидат" "Discord" "YouTube" "GW-Safe" "${NC}"
-    printf "%b-------------------------------------------------------------------%b\n" "${DGRAY}" "${NC}"
+    printf "%b%-4s %s %-12s %-12s %-8s %-8s%b\n" "${BOLD}" "№" "$(tui_pad "Кандидат" 32)" "Discord" "YouTube" "Видео" "GW-Safe" "${NC}"
+    printf "%b------------------------------------------------------------------------%b\n" "${DGRAY}" "${NC}"
 
     local cand_scores_d=""
     local cand_scores_y=""
     local perfect_cand=0
+    local d_max=0 y_max=0 _h
+    for _h in ${DISCORD_PROBE_HOSTS}; do d_max=$(( d_max + 2 )); done
+    for _h in ${YOUTUBE_PROBE_HOSTS}; do y_max=$(( y_max + 2 )); done
+    # One more YouTube point: the real video stream (see probe_youtube_video).
+    y_max=$(( y_max + 1 ))
 
     # ---- PASS 1: Screening of each bundle for Discord & YouTube (2 repeats) ----
     local i=1
@@ -127,15 +144,18 @@ strategy_generator_worker() {
             gw_safe="${GREEN}Да${NC}"
         fi
 
-        printf "\r\033[K%-4s %-32s %b[..] Тест... [%s/%s, %ss]%b" \
-            "${i}" "${c_name}" "${YELLOW}" "${i}" "${CANDIDATES_COUNT}" "$(( $(date +%s) - t_start ))" "${NC}"
+        printf "\r\033[K%-4s %s %b[..] Тест... [%s/%s, %ss]%b" \
+            "${i}" "$(tui_pad "${c_name}" 32)" "${YELLOW}" "${i}" "${CANDIDATES_COUNT}" "$(( $(date +%s) - t_start ))" "${NC}"
 
         # Apply candidate as standalone test rule
         local test_opt
         test_opt=$(combo_build_single_test_args "${c_tls}")
         if ! zapret_set_opt "${test_opt}"; then
-            printf "\r\033[K%-4s %-32s %b%-12s%b %b%-12s%b %b\n" \
-                "${i}" "${c_name}" "${RED}" "Сбой" "${NC}" "${RED}" "Сбой" "${NC}" "${gw_safe}"
+            printf "\r\033[K%-4s %s %b%s%b %b%s%b %b%s%b %b\n" \
+                "${i}" "$(tui_pad "${c_name}" 32)" \
+                "${RED}" "$(tui_pad "Сбой" 12)" "${NC}" \
+                "${RED}" "$(tui_pad "Сбой" 12)" "${NC}" \
+                "${DGRAY}" "$(tui_pad "-" 8)" "${NC}" "${gw_safe}"
             cand_scores_d="${cand_scores_d} ${i}:0"
             cand_scores_y="${cand_scores_y} ${i}:0"
             i=$(( i + 1 ))
@@ -144,8 +164,11 @@ strategy_generator_worker() {
 
         # If daemon crashed or failed to start, score 0 and move on immediately
         if ! zapret_is_running; then
-            printf "\r\033[K%-4s %-32s %b%-12s%b %b%-12s%b %b\n" \
-                "${i}" "${c_name}" "${RED}" "Сбой" "${NC}" "${RED}" "Сбой" "${NC}" "${gw_safe}"
+            printf "\r\033[K%-4s %s %b%s%b %b%s%b %b%s%b %b\n" \
+                "${i}" "$(tui_pad "${c_name}" 32)" \
+                "${RED}" "$(tui_pad "Сбой" 12)" "${NC}" \
+                "${RED}" "$(tui_pad "Сбой" 12)" "${NC}" \
+                "${DGRAY}" "$(tui_pad "-" 8)" "${NC}" "${gw_safe}"
             cand_scores_d="${cand_scores_d} ${i}:0"
             cand_scores_y="${cand_scores_y} ${i}:0"
             i=$(( i + 1 ))
@@ -180,22 +203,38 @@ strategy_generator_worker() {
         local d_score=$(( d_score_rep1 + d_score_rep2 ))
         local y_score=$(( y_score_rep1 + y_score_rep2 ))
 
+        # The page alone is not proof: measure the real video stream.
+        local y_video y_v_ok y_v_kbps y_v_col y_v_text
+        y_video=$(probe_youtube_video)
+        y_v_ok=$(echo "${y_video}" | awk '{print $1 + 0}')
+        y_v_kbps=$(echo "${y_video}" | awk '{print $3 + 0}')
+        y_score=$(( y_score + y_v_ok ))
+        y_v_col="${RED}"; y_v_text="нет"
+        if [ "${y_v_ok}" -eq 1 ]; then
+            y_v_col="${GREEN}"; y_v_text="${y_v_kbps} КБ/с"
+        fi
+
         local d_col="${RED}"
         [ "${d_score}" -gt 0 ] && d_col="${YELLOW}"
-        [ "${d_score}" -eq 6 ] && d_col="${GREEN}"
+        [ "${d_max}" -gt 0 ] && [ "${d_score}" -eq "${d_max}" ] && d_col="${GREEN}"
 
         local y_col="${RED}"
         [ "${y_score}" -gt 0 ] && y_col="${YELLOW}"
-        [ "${y_score}" -eq 6 ] && y_col="${GREEN}"
+        [ "${y_max}" -gt 0 ] && [ "${y_score}" -eq "${y_max}" ] && y_col="${GREEN}"
 
-        printf "\r\033[K%-4s %-32s %b%s/6%b        %b%s/6%b        %b\n" \
-            "${i}" "${c_name}" "${d_col}" "${d_score}" "${NC}" "${y_col}" "${y_score}" "${NC}" "${gw_safe}"
+        printf "\r\033[K%-4s %s %b%-12s%b %b%-12s%b %b%-8s%b %b\n" \
+            "${i}" "$(tui_pad "${c_name}" 32)" \
+            "${d_col}" "${d_score}/${d_max}" "${NC}" \
+            "${y_col}" "${y_score}/${y_max}" "${NC}" \
+            "${y_v_col}" "$(tui_pad "${y_v_text}" 8)" "${NC}" "${gw_safe}"
 
         cand_scores_d="${cand_scores_d} ${i}:${d_score}"
         cand_scores_y="${cand_scores_y} ${i}:${y_score}"
 
-        # Early exit check: 100% (6/6) on both repeats and gateway-friendly
-        if [ "${d_score}" -eq 6 ] && [ "${y_score}" -eq 6 ] && is_gateway_friendly "${c_tls}"; then
+        # Early exit check: 100% on both repeats and gateway-friendly
+        if [ "${d_max}" -gt 0 ] && [ "${y_max}" -gt 0 ] && \
+           [ "${d_score}" -eq "${d_max}" ] && [ "${y_score}" -eq "${y_max}" ] && \
+           is_gateway_friendly "${c_tls}"; then
             printf "\n"
             tui_success "Найден надежный универсальный бандл #${i} (${c_name})! Переход к сборке."
             perfect_cand="${i}"
@@ -306,9 +345,15 @@ strategy_generator_worker() {
             local cd_max_total=$(( cd_m1 + cd_m2 ))
             local cy_max_total=$(( cy_m1 + cy_m2 ))
 
-            # Determine maximum score dynamically from probe suite
-            local probe_max="${cd_max_total}"
-            [ "${cy_max_total}" -lt "${probe_max}" ] && probe_max="${cy_max_total}"
+            # Same fifth YouTube check as Pass 1: one video measurement (5 points).
+            local p2_video p2_v_ok p2_v_kbps p2_v_text
+            p2_video=$(probe_youtube_video)
+            p2_v_ok=$(echo "${p2_video}" | awk '{print $1 + 0}')
+            p2_v_kbps=$(echo "${p2_video}" | awk '{print $3 + 0}')
+            cy_score=$(( cy_score + p2_v_ok * 5 ))
+            cy_max_total=$(( cy_max_total + 5 ))
+            p2_v_text="НЕТ"
+            [ "${p2_v_ok}" -eq 1 ] && p2_v_text="OK (${p2_v_kbps} КБ/с)"
 
             # Pass 2 score = min(score_D, score_Y)
             local cur_min
@@ -320,8 +365,8 @@ strategy_generator_worker() {
             local cur_sum=$(( cd_score + cy_score ))
             local cur_len=$(( ${#d_tls} + ${#y_tls} ))
 
-            printf "  -> Результат: Discord: %s/%s, YouTube: %s/%s (Min: %s, Sum: %s)\n" \
-                "${cd_score}" "${cd_max_total}" "${cy_score}" "${cy_max_total}" "${cur_min}" "${cur_sum}"
+            printf "  -> Результат: Discord: %s/%s, YouTube: %s/%s, видео: %s\n" \
+                "${cd_score}" "${cd_max_total}" "${cy_score}" "${cy_max_total}" "${p2_v_text}"
 
             # Compare: maximize cur_min, then cur_sum, tie-break on shorter/simpler options
             local is_better=0
@@ -346,10 +391,11 @@ strategy_generator_worker() {
             printf "%s|%s|%s|%s|%s|%s|%s\n" \
                 "${attempt}" "${d_name}" "${y_name}" "${cur_min}" "${cur_sum}" "${d_idx}" "${y_idx}" >> "${combo_res_file}"
 
-            # Early exit: break both loops if max score reached
-            if [ "${probe_max}" -gt 0 ] && [ "${cur_min}" -ge "${probe_max}" ]; then
+            # Early exit: break both loops only when both Discord and YouTube reach 100%
+            if [ "${cd_max_total}" -gt 0 ] && [ "${cy_max_total}" -gt 0 ] && \
+               [ "${cd_score}" -ge "${cd_max_total}" ] && [ "${cy_score}" -ge "${cy_max_total}" ]; then
                 if [ "${Z2M_EARLY_EXIT:-0}" = "1" ] || [ "${Z2M_NONINTERACTIVE:-0}" = "1" ]; then
-                    tui_success "Достигнут максимальный результат (${cur_min}/${probe_max})! Досрочный выход."
+                    tui_success "Достигнут максимальный результат (${cd_score}/${cd_max_total}, ${cy_score}/${cy_max_total})! Досрочный выход."
                     break 2
                 fi
             fi
@@ -368,19 +414,24 @@ strategy_generator_worker() {
         return 1
     fi
 
+    local best_d_name best_y_name
+    best_d_name=$(get_candidate_name "${best_d_idx}")
+    best_y_name=$(get_candidate_name "${best_y_idx}")
+    echo ""
+    tui_success "Лучшая найденная связка: Discord «${best_d_name}» + YouTube «${best_y_name}»."
+
     # Check against baseline: apply winner only if best_min > baseline, else ask or rollback
     if [ "${best_min}" -le "${base_min}" ]; then
-        echo ""
-        tui_warn "Сгенерированная комбинация (Min: ${best_min}) не превосходит текущую конфигурацию (Baseline Min: ${base_min})."
+        tui_warn "Она не превосходит вашу текущую стратегию (текущая: Discord $(( base_d_score / 5 ))/$(( b_d_max / 5 )), YouTube $(( base_y_score / 5 ))/$(( b_y_max / 5 )))."
         local ans
-        ans=$(tui_prompt "Применить найденную комбинацию всё равно? [y/N]" "N")
+        ans=$(tui_prompt "Всё равно выбрать и применить найденную связку? [y/N]" "N")
         case "${ans}" in
             y|Y|yes|YES)
                 tui_info "Применение подтверждено пользователем."
                 ;;
             *)
                 rm -f "${combo_res_file}" 2>/dev/null
-                tui_info "Откатываемся к исходной конфигурации (baseline)..."
+                tui_info "Сохраняем текущую конфигурацию..."
                 tui_pause
                 return 0
                 ;;
@@ -398,11 +449,11 @@ strategy_generator_worker() {
         while IFS='|' read -r c_num c_dname c_yname c_min c_sum c_didx c_yidx; do
             if [ "${c_didx}" = "${best_d_idx}" ] && [ "${c_yidx}" = "${best_y_idx}" ]; then
                 best_combo_num="${c_num}"
-                printf "  %b%2s. Discord: %-16s + YouTube: %-16s (Баллы: %s) <- Рекомендуется%b\n" \
-                    "${GREEN}${BOLD}" "${c_num}" "${c_dname}" "${c_yname}" "${c_sum}" "${NC}"
+                printf "  %b%2s. Discord: %s + YouTube: %s <- Лучшая%b\n" \
+                    "${GREEN}${BOLD}" "${c_num}" "$(tui_pad "${c_dname}" 28)" "$(tui_pad "${c_yname}" 28)" "${NC}"
             else
-                printf "  %2s. Discord: %-16s + YouTube: %-16s (Баллы: %s)\n" \
-                    "${c_num}" "${c_dname}" "${c_yname}" "${c_sum}"
+                printf "  %2s. Discord: %s + YouTube: %s\n" \
+                    "${c_num}" "$(tui_pad "${c_dname}" 28)" "$(tui_pad "${c_yname}" 28)"
             fi
         done < "${combo_res_file}"
         printf "   0. Отмена (оставить текущие настройки)\n\n"
@@ -452,12 +503,27 @@ strategy_generator_worker() {
     tui_header "Итоговая персональная стратегия применена!"
     tui_success "Discord профиль : ${win_d_name}"
     tui_success "YouTube профиль : ${win_y_name}"
+
+    # Final verdict on the configuration that is now live: the score above is
+    # a prediction, this is what the user will actually experience.
+    local final_video final_ok final_kbps
+    final_video=$(probe_youtube_video)
+    final_ok=$(echo "${final_video}" | awk '{print $1 + 0}')
+    final_kbps=$(echo "${final_video}" | awk '{print $3 + 0}')
+    if [ "${final_ok}" -eq 1 ]; then
+        tui_success "Видео YouTube   : воспроизводится (${final_kbps} КБ/с)"
+    else
+        tui_error "Видео YouTube   : НЕ воспроизводится (${final_kbps} КБ/с)"
+        tui_warn "Стратегия открывает сайт YouTube, но поток видео провайдер режет/душит."
+        tui_info "Перебор TLS-бандлов это не лечит. Включите блок QUIC (z2m -q, меню 5, UDP 443) и повторите; DoH — пункт 6."
+    fi
+
     tui_info "Voice Discord   : STUN + IP Discovery (голос проверяется в приложении)"
     tui_info "Конфигурация успешно сохранена и применена."
     echo ""
 
-    # Mention that curl checks only TCP/TLS, UDP voice is not tested
-    tui_info "Примечание: Проверка curl тестирует только протоколы TCP и TLS."
+    # Voice is the only path still checked by hand.
+    tui_info "Примечание: хосты проверяются по TCP/TLS, видео — реальной загрузкой блока потока."
     tui_info "Голосовая связь Discord использует UDP (STUN / RTP)."
     tui_info "Если звонки не подключаются, попробуйте исправление:"
     tui_info "  Главное меню -> Пункт 4 (Исправление Discord Voice / custom.d #50)"

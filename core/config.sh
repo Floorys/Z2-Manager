@@ -4,7 +4,7 @@
 # Zapret2-Manager: Global Configuration & Environment Constants
 # ==============================================================================
 
-Z2M_VERSION="1.4.1"
+Z2M_VERSION="1.5.0"
 Z2M_APP_NAME="Zapret2-Manager"
 Z2M_GITHUB_REPO="Floorys/Z2-Manager"
 
@@ -44,6 +44,9 @@ UCI_SECTION="zapret2.config"
 DEFAULT_PORTS_TCP="80,443,2053,2083,2087,2096,8443"
 DEFAULT_PORTS_UDP="443,19294-19344,50000-65535"
 
+# Built-in DoH hostnames (geo-unblocking RU resolvers + popular global DoH)
+DEFAULT_DOH_FIX_DOMAINS="dns.comss.one,xbox-dns.ru,dns.malw.link,freedns.controld.com,dns.quad9.net,dns10.quad9.net,dns.google,cloudflare-dns.com,dns.adguard-dns.com,dns.adguard.com"
+
 # Manager Runtime Directories
 # If Z2M_DIR is not exported, resolve relative to this file
 if [ -z "${Z2M_DIR:-}" ] || [ ! -d "${Z2M_DIR}/core" ]; then
@@ -70,7 +73,6 @@ fi
 export Z2M_DIR
 
 Z2M_TMP="/tmp/zapret2-manager"
-Z2M_BACKUP_DIR="${Z2M_DIR}/backups"
 Z2M_LOG_FILE="${Z2M_TMP}/z2m.log"
 
 # Create writable runtime state only for operations that actually need it.
@@ -94,13 +96,27 @@ Z2M_PROBE_REPEAT_DELAY="${Z2M_PROBE_REPEAT_DELAY:-1}"
 # Pause (seconds) after a service restart before probing the new strategy.
 Z2M_RESTART_SETTLE="${Z2M_RESTART_SETTLE:-1}"
 
+# --- Real YouTube playback probe ---
+# A reachable page or CDN root proves nothing: RU ISPs shape the video stream
+# itself. So the first block of a real videoplayback response is downloaded and
+# both its size and average speed are checked.
+# Test clip id, stream part size (bytes) and the minimum speed a playable
+# stream needs (KB/s). Lower the speed threshold on genuinely slow links.
+Z2M_VIDEO_ID="${Z2M_VIDEO_ID:-dQw4w9WgXcQ}"
+Z2M_VIDEO_BYTES="${Z2M_VIDEO_BYTES:-262144}"
+Z2M_VIDEO_MIN_KBPS="${Z2M_VIDEO_MIN_KBPS:-100}"
+Z2M_VIDEO_TIMEOUT="${Z2M_VIDEO_TIMEOUT:-6}"
+
 # Probing target endpoints (Expanded suite inspired by StressOzz)
+# YouTube video is not served by youtube.com but by *.googlevideo.com, and the
+# signed stream URL cannot be guessed, so the video itself is measured by
+# probe_youtube_video() instead of a host check.
 DISCORD_PROBE_HOSTS="discord.com gateway.discord.gg cdn.discordapp.com"
-YOUTUBE_PROBE_HOSTS="www.youtube.com redirector.googlevideo.com i.ytimg.com yt3.ggpht.com"
+YOUTUBE_PROBE_HOSTS="www.youtube.com i.ytimg.com"
 BLOCKED_PROBE_HOSTS="rutracker.org x.com instagram.com"
 
 # Benchmark domain suite for auto-selection (YouTube + Discord + RKN blocked)
-ALL_PROBE_HOSTS="www.youtube.com redirector.googlevideo.com discord.com gateway.discord.gg rutracker.org"
+ALL_PROBE_HOSTS="www.youtube.com i.ytimg.com discord.com gateway.discord.gg rutracker.org"
 
 # Full Diagnostic suite (11 domains across YouTube, Discord, RKN blocks & connection control)
 DIAGNOSTIC_HOSTS="www.youtube.com redirector.googlevideo.com i.ytimg.com yt3.ggpht.com discord.com gateway.discord.gg cdn.discordapp.com rutracker.org x.com instagram.com vk.com"

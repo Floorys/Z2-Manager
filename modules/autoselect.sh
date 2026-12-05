@@ -20,16 +20,37 @@ run_test_discord_only() {
     z2m_run_guarded catalog_autoselect "${DISCORD_PROBE_HOSTS}" "Подбор для Discord"
 }
 
+# The video stream only exists for the YouTube suites; Discord-only runs skip it.
+catalog_has_video() {
+    case " $1 " in
+        *youtube*|*googlevideo*) return 0 ;;
+    esac
+    return 1
+}
+
 # Sum the two repeats, avoiding integer-average ties and false perfect results.
 catalog_measure() {
-    local first second
-    first=$(probe_host_list "$1")
+    local hosts="$1" first second video v_ok=0 v_kbps=0 use=0
+    catalog_has_video "${hosts}" && use=1
+    first=$(probe_host_list "${hosts}")
     sleep "${Z2M_PROBE_REPEAT_DELAY:-1}"
-    second=$(probe_host_list "$1")
-    printf '%s\n%s\n' "${first}" "${second}" | awk '
+    second=$(probe_host_list "${hosts}")
+    if [ "${use}" -eq 1 ]; then
+        video=$(probe_youtube_video)
+        v_ok=$(echo "${video}" | awk '{print $1 + 0}')
+        v_kbps=$(echo "${video}" | awk '{print $3 + 0}')
+    fi
+    printf '%s\n%s\n' "${first}" "${second}" | awk -v vok="${v_ok}" -v vkb="${v_kbps}" -v use="${use}" '
         { ok += $1; total += $2; score += $3; maximum += $4 }
-        END { print ok, total, score, maximum }
-    '
+        END {
+            # One extra check on the same 5-point scale: a strategy that opens
+            # the page but cannot stream video must not look perfect.
+            if (use == 1) {
+                total += 1; maximum += 5
+                if (vok == 1) { ok += 1; score += 5 }
+            }
+            print ok + 0, total + 0, score + 0, maximum + 0, vok + 0, vkb + 0
+        }'
 }
 
 catalog_autoselect() {
@@ -49,15 +70,29 @@ catalog_autoselect() {
     zapret_sync_fake_blobs || { tui_error "Не удалось синхронизировать файлы фейков!"; tui_pause; return 1; }
     zapret_sync_hostlists 0 || { tui_error "Не удалось синхронизировать списки хостов!"; tui_pause; return 1; }
 
-    local baseline result base_score base_fail
-    tui_info "Замер текущей конфигурации теми же пробами (2 повтора)..."
+    local baseline result base_ok base_total base_score base_fail base_vok base_vkbps
+    tui_info "Проверка вашей текущей стратегии (2 повтора)..."
+    if catalog_has_video "${hosts}"; then
+        tui_info "YouTube: дополнительно качается реальный поток видео (${Z2M_VIDEO_BYTES} байт, порог ${Z2M_VIDEO_MIN_KBPS} КБ/с)."
+    fi
     baseline=$(catalog_measure "${hosts}")
+    base_ok=$(echo "${baseline}" | awk '{print $1 + 0}')
+    base_total=$(echo "${baseline}" | awk '{print $2 + 0}')
     base_score=$(echo "${baseline}" | awk '{print $3 + 0}')
     base_fail=$(echo "${baseline}" | awk '{print ($2 - $1) + 0}')
-    tui_info "Baseline: ${base_score}, неуспешных проверок: ${base_fail}"
+    base_vok=$(echo "${baseline}" | awk '{print $5 + 0}')
+    base_vkbps=$(echo "${baseline}" | awk '{print $6 + 0}')
+    tui_info "Текущая стратегия: доступно ${base_ok}/${base_total} (ошибок: ${base_fail})"
+    if catalog_has_video "${hosts}"; then
+        if [ "${base_vok}" -eq 1 ]; then
+            tui_success "Видео YouTube: поток идёт (${base_vkbps} КБ/с)."
+        else
+            tui_warn "Видео YouTube: поток НЕ идёт (${base_vkbps} КБ/с) — открывается только сайт."
+        fi
+    fi
     tui_print_result_table_header
 
-    local best_idx=0 best_score=-1 best_fail=999 i=1
+    local best_idx=0 best_score=-1 best_fail=999 best_ok=0 best_total=0 i=1
     local name opt ok total score maximum fail
     local res_file="${Z2M_TMP}/results.$$"
     : > "${res_file}" 2>/dev/null
@@ -85,6 +120,7 @@ catalog_autoselect() {
             [ "${score}" -eq "${best_score}" ] && [ "${fail}" -lt "${best_fail}" ];
         }; then
             best_idx="${i}"; best_score="${score}"; best_fail="${fail}"
+            best_ok="${ok}"; best_total="${total}"
         fi
         if [ "${maximum}" -gt 0 ] && [ "${score}" -eq "${maximum}" ] && [ "${fail}" -eq 0 ]; then
             if [ "${Z2M_EARLY_EXIT:-0}" = "1" ] || [ "${Z2M_NONINTERACTIVE:-0}" = "1" ]; then
@@ -96,21 +132,28 @@ catalog_autoselect() {
     done
     if [ "${best_score}" -le 0 ]; then
         rm -f "${res_file}" 2>/dev/null
-        tui_error "Ни одна стратегия не прошла проверки. Выполняется откат."
+        tui_error "Ни одна стратегия не прошла проверки. Возвращаем исходную конфигурацию."
         tui_pause
         return 1
     fi
+
+    local best_name
+    best_name=$(catalog_get_name "${best_idx}")
+    echo ""
+    tui_success "Лучший результат в каталоге: #${best_idx} «${best_name}» (${best_ok}/${best_total}, ошибок: ${best_fail})."
+
     # Equal results also retain the user's configuration by default.
     if [ "${best_score}" -lt "${base_score}" ] || {
         [ "${best_score}" -eq "${base_score}" ] && [ "${best_fail}" -ge "${base_fail}" ];
     }; then
+        tui_warn "Ваша текущая стратегия уже даёт ${base_ok}/${base_total} (ошибок: ${base_fail}) — замена не даст улучшения."
         local answer
-        answer=$(tui_prompt "Результат не лучше baseline. Применить всё равно? [y/N]" "N")
+        answer=$(tui_prompt "Всё равно выбрать и применить стратегию из каталога? [y/N]" "N")
         case "${answer}" in
             y|Y|yes|YES) ;;
             *)
                 rm -f "${res_file}" 2>/dev/null
-                tui_info "Сохраняем исходную конфигурацию."
+                tui_info "Сохраняем текущую конфигурацию."
                 tui_pause
                 return 0
                 ;;
@@ -124,11 +167,11 @@ catalog_autoselect() {
         local r_idx r_name r_ok r_tot r_sc r_fl
         while IFS='|' read -r r_idx r_name r_ok r_tot r_sc r_fl; do
             if [ "${r_idx}" = "${best_idx}" ]; then
-                printf "  %b%2s. %-32s [%s/%s доступно] <- Рекомендуется%b\n" \
-                    "${GREEN}${BOLD}" "${r_idx}" "${r_name}" "${r_ok}" "${r_tot}" "${NC}"
+                printf "  %b%2s. %s [%s/%s доступно] <- Лучшая%b\n" \
+                    "${GREEN}${BOLD}" "${r_idx}" "$(tui_pad "${r_name}" 42)" "${r_ok}" "${r_tot}" "${NC}"
             else
-                printf "  %2s. %-32s [%s/%s доступно]\n" \
-                    "${r_idx}" "${r_name}" "${r_ok}" "${r_tot}"
+                printf "  %2s. %s [%s/%s доступно]\n" \
+                    "${r_idx}" "$(tui_pad "${r_name}" 42)" "${r_ok}" "${r_tot}"
             fi
         done < "${res_file}"
         printf "   0. Отмена (оставить текущие настройки)\n\n"
@@ -160,6 +203,18 @@ catalog_autoselect() {
     zapret_set_opt "${opt}" || return 1
     z2m_transaction_commit
     tui_success "Применена стратегия: $(catalog_get_name "${chosen_idx}")"
+    if catalog_has_video "${hosts}"; then
+        local live_video live_ok live_kbps
+        live_video=$(probe_youtube_video)
+        live_ok=$(echo "${live_video}" | awk '{print $1 + 0}')
+        live_kbps=$(echo "${live_video}" | awk '{print $3 + 0}')
+        if [ "${live_ok}" -eq 1 ]; then
+            tui_success "Видео YouTube воспроизводится (${live_kbps} КБ/с)."
+        else
+            tui_error "Видео YouTube НЕ воспроизводится (${live_kbps} КБ/с): стратегия открывает сайт, но не поток."
+            tui_info "Это не лечится перебором TLS-стратегий. Включите блок QUIC (z2m -q, меню 5, UDP 443), чтобы плеер ушёл на TCP, и повторите."
+        fi
+    fi
     tui_info "Проверены TCP/TLS; голосовой UDP-трафик проверяйте в Discord."
     tui_pause
 }
@@ -175,8 +230,8 @@ run_test_current_strategy() {
         return 1
     fi
     tui_info "Опрос контрольных доменов (HTTP и TLS 1.2)..."
-    printf '%-28s %-20s %-12s %-12s\n' "Хост" "Категория" "HTTP Доступ" "TLS 1.2"
-    printf '%b-------------------------------------------------------------------%b\n' "${DGRAY}" "${NC}"
+    printf '%s %s %s %s\n' "$(tui_pad "Хост" 28)" "$(tui_pad "Категория" 20)" "$(tui_pad "HTTP Доступ" 12)" "TLS 1.2"
+    printf '%b-------------------------------------------------------------------------%b\n' "${DGRAY}" "${NC}"
     local http_map tls_map h http_res tls_res http_str tls_str
     http_map=$(probe_hosts_map "${DIAGNOSTIC_HOSTS}")
     tls_map=$(probe_hosts_map "${DIAGNOSTIC_HOSTS}" "${Z2M_PROBE_TIMEOUT:-2}" tls12)
@@ -184,16 +239,27 @@ run_test_current_strategy() {
         http_res=$(echo "${http_map}" | awk -v h="${h}" '$1 == h { print $2 }')
         tls_res=$(echo "${tls_map}" | awk -v h="${h}" '$1 == h { print $2 }')
         if [ "${http_res}" = "1" ]; then
-            http_str="${GREEN}OK${NC}  "
+            http_str="${GREEN}$(tui_pad "OK" 12)${NC}"
         else
-            http_str="${RED}Блок${NC}"
+            http_str="${RED}$(tui_pad "Блок" 12)${NC}"
         fi
         if [ "${tls_res}" = "1" ]; then
-            tls_str="${GREEN}OK${NC}  "
+            tls_str="${GREEN}OK${NC}"
         else
             tls_str="${RED}Сбой${NC}"
         fi
-        printf '%-28s %-20s %b        %b\n' "${h}" "$(probe_get_host_category "${h}")" "${http_str}" "${tls_str}"
+        printf '%s %s %b %b\n' "$(tui_pad "${h}" 28)" "$(tui_pad "$(probe_get_host_category "${h}")" 20)" "${http_str}" "${tls_str}"
     done
+    echo ""
+    local video v_ok v_kbps
+    video=$(probe_youtube_video)
+    v_ok=$(echo "${video}" | awk '{print $1 + 0}')
+    v_kbps=$(echo "${video}" | awk '{print $3 + 0}')
+    printf "%bПоток видео YouTube:%b " "${BOLD}" "${NC}"
+    if [ "${v_ok}" -eq 1 ]; then
+        printf "%bOK%b (%s КБ/с)\n" "${GREEN}" "${NC}" "${v_kbps}"
+    else
+        printf "%bНЕТ%b (%s КБ/с) — страница открывается, ролик не играет\n" "${RED}" "${NC}" "${v_kbps}"
+    fi
     tui_pause
 }
