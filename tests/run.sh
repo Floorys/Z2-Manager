@@ -79,6 +79,7 @@ export BLOCK_PAGE
 . "${ROOT}/core/zapret_service.sh"
 . "${ROOT}/modules/updater.sh"
 . "${ROOT}/modules/blockcheck.sh"
+. "${ROOT}/modules/custom_strategy.sh"
 
 Z2M_TMP="${TMP_ROOT}/runtime"
 export Z2M_TMP

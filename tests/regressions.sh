@@ -362,6 +362,58 @@ blockcheck_menu_restores_service() (
 check "BlockCheck2 menu stops zapret2, runs the test and restores the service" blockcheck_menu_restores_service
 
 # ---------------------------------------------------------------------------
+# Custom strategy lab
+# ---------------------------------------------------------------------------
+
+custom_strategy_names_parsed() (
+    names=$(custom_strategy_desync_names \
+        '--filter-tcp=443 --lua-desync=fake:blob=tls_google --lua-desync=multisplit:pos=1' \
+        | tr '\n' ' ')
+    [ "${names% }" = "fake multisplit" ]
+)
+check "custom strategy lab reads every --lua-desync function name" custom_strategy_names_parsed
+
+custom_strategy_unknown_flagged() (
+    fixture
+    mkdir -p "${ZAPRET2_DIR}/lua"
+    printf '%s\n' 'function fake(ctx, desync)' > "${ZAPRET2_DIR}/lua/zapret-antidpi.lua"
+    [ "$(custom_strategy_unknown_functions '--lua-desync=fake:blob=x')" = "" ] || return 1
+    [ "$(custom_strategy_unknown_functions '--lua-desync=fake:blob=x --lua-desync=bogus')" = "bogus" ]
+)
+check "custom strategy lab flags a desync function missing from the Lua modules" custom_strategy_unknown_flagged
+
+custom_strategy_wrap_fragment() (
+    fixture
+    local frag full
+    frag='--lua-desync=fake:blob=tls_google:repeats=6'
+    full=$(custom_strategy_normalize "${frag}") || return 1
+    echo "${full}" | grep -q -- '--filter-tcp=443-65535' &&
+        echo "${full}" | grep -q -F -- "${frag}" &&
+        [ "$(custom_strategy_normalize '--filter-tcp=443 --lua-desync=drop')" = '--filter-tcp=443 --lua-desync=drop' ]
+)
+check "custom strategy lab wraps a TLS fragment and keeps a full NFQWS2_OPT line" custom_strategy_wrap_fragment
+
+custom_strategy_keep() (
+    fixture
+    catalog_measure() {
+        if grep -q 'NFQWS2_OPT="original"' "${ZAPRET2_CONFIG}"; then
+            echo '2 3 10 15 0 0'
+        else
+            echo '3 3 15 15 1 800'
+        fi
+    }
+    zapret_set_opt() {
+        printf 'NFQWS2_OPT="%s"\n' "$1" > "${ZAPRET2_CONFIG}"
+        echo running > "${CASE_DIR}/status"
+        return 0
+    }
+    tui_prompt() { echo y; }
+    custom_strategy_worker "custom-args" >/dev/null 2>&1 || return 1
+    grep -q 'NFQWS2_OPT="custom-args"' "${ZAPRET2_CONFIG}"
+)
+check "custom strategy lab applies the strategy when the user keeps it" custom_strategy_keep
+
+# ---------------------------------------------------------------------------
 # Concurrent probing engine
 # ---------------------------------------------------------------------------
 
