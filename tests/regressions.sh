@@ -772,6 +772,15 @@ update_all_no_exec() (
 )
 check "run_update_all invokes run_self_update with --no-exec" update_all_no_exec
 
+mktemp_templates_are_portable() (
+    x6="XXXXXX"
+    if find "${ROOT}" -name '*.sh' -exec grep -l -E "mktemp.*\.${x6}\." {} \; 2>/dev/null | grep -q .; then
+        return 1
+    fi
+    return 0
+)
+check "mktemp templates end with XXXXXX (BusyBox rejects a suffix)" mktemp_templates_are_portable
+
 tui_pad_utf8_width() (
     local a b
     a=$(tui_pad "Комбо" 10)

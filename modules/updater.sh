@@ -477,7 +477,9 @@ run_self_update() {
     local update_url="https://github.com/${Z2M_GITHUB_REPO:-Floorys/Z2-Manager}/archive/refs/heads/main.tar.gz"
     z2m_prepare_runtime || return 1
     local tmp_tar
-    tmp_tar=$(mktemp "${Z2M_TMP}/z2m_update.XXXXXX.tar.gz")
+    # BusyBox mktemp requires the template to END with XXXXXX; a suffix after
+    # the X block ("...XXXXXX.tar.gz") fails with EINVAL on OpenWrt.
+    tmp_tar=$(mktemp "${Z2M_TMP}/z2m_update.XXXXXX")
     local tmp_dir
     tmp_dir=$(mktemp -d "${Z2M_TMP}/z2m_extracted.XXXXXX")
     if [ -z "${tmp_tar}" ] || [ -z "${tmp_dir}" ]; then
