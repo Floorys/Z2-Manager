@@ -25,11 +25,19 @@ zapret_is_installed() {
     return 1
 }
 
+# A crashed daemon can stay as a zombie: it still answers pidof/pgrep but can
+# neither be stopped nor filter traffic. Counting it as "running" made the
+# manager report success and made every rollback look like a failure.
 zapret_is_running() {
-    pidof nfqws2 >/dev/null 2>&1 && return 0
-    pgrep nfqws2 >/dev/null 2>&1 && return 0
-    pidof nfqws >/dev/null 2>&1 && return 0
-    pgrep nfqws >/dev/null 2>&1 && return 0
+    local p state
+    for p in $(pidof nfqws2 2>/dev/null) $(pgrep nfqws2 2>/dev/null) \
+             $(pidof nfqws 2>/dev/null) $(pgrep nfqws 2>/dev/null); do
+        if [ ! -r "/proc/${p}/stat" ]; then
+            return 0
+        fi
+        state=$(sed 's/.*) //' "/proc/${p}/stat" 2>/dev/null | awk '{print $1}')
+        [ "${state}" != "Z" ] && return 0
+    done
     return 1
 }
 
@@ -361,49 +369,66 @@ zapret_backup_config() {
     echo "${backup_file}"
 }
 
+# Last service/daemon log lines. A failed start is almost always explained
+# here ("unsupported argument", "file not found", OOM kill), so print them
+# instead of leaving the user with a bare "rollback incomplete".
+zapret_log_hint() {
+    command -v logread >/dev/null 2>&1 || return 0
+    local lines
+    lines=$(logread 2>/dev/null | grep -iE 'nfqws|zapret' | tail -n 6)
+    [ -n "${lines}" ] || return 0
+    printf '%s\n' "${lines}" >&2
+}
+
 # Stop using the current custom script before replacing it, so its firewall
 # cleanup still runs. Keep the snapshot if any part of recovery fails.
 zapret_restore_config() {
     local backup_file="$1"
     [ -d "${backup_file}" ] && [ -f "${backup_file}/status" ] || return 1
-    local rc=0
-    zapret_stop || rc=1
+    local rc=0 failed=""
+    zapret_stop || { rc=1; failed="${failed} stop"; }
     if [ -f "${backup_file}/uci" ]; then
-        uci import zapret2 < "${backup_file}/uci" 2>/dev/null || rc=1
-        uci commit zapret2 2>/dev/null || rc=1
+        uci import zapret2 < "${backup_file}/uci" 2>/dev/null || { rc=1; failed="${failed} uci-import"; }
+        uci commit zapret2 2>/dev/null || { rc=1; failed="${failed} uci-commit"; }
     fi
     if [ -f "${backup_file}/config" ]; then
-        cp -p "${backup_file}/config" "${ZAPRET2_CONFIG}" || rc=1
+        cp -p "${backup_file}/config" "${ZAPRET2_CONFIG}" || { rc=1; failed="${failed} config"; }
     else
-        rm -f "${ZAPRET2_CONFIG}" || rc=1
+        rm -f "${ZAPRET2_CONFIG}" || { rc=1; failed="${failed} config"; }
     fi
     local custom="${ZAPRET2_DIR}/init.d/openwrt/custom.d/50-script.sh"
-    rm -f "${custom}" || rc=1
+    rm -f "${custom}" || { rc=1; failed="${failed} custom"; }
     if [ -e "${backup_file}/custom" ] || [ -L "${backup_file}/custom" ]; then
-        mkdir -p "${custom%/*}" && cp -Pp "${backup_file}/custom" "${custom}" || rc=1
+        mkdir -p "${custom%/*}" && cp -Pp "${backup_file}/custom" "${custom}" || { rc=1; failed="${failed} custom"; }
     fi
     if [ -d "${ZAPRET2_DIR}/.z2m-discord" ]; then
-        rm -r "${ZAPRET2_DIR}/.z2m-discord" || rc=1
+        rm -r "${ZAPRET2_DIR}/.z2m-discord" || { rc=1; failed="${failed} discord"; }
     fi
     if [ -d "${backup_file}/discord-state" ]; then
-        cp -Rp "${backup_file}/discord-state" "${ZAPRET2_DIR}/.z2m-discord" || rc=1
+        cp -Rp "${backup_file}/discord-state" "${ZAPRET2_DIR}/.z2m-discord" || { rc=1; failed="${failed} discord"; }
     fi
-    rm -f "${ZAPRET2_DIR}/.z2m-doh-fix" || rc=1
+    rm -f "${ZAPRET2_DIR}/.z2m-doh-fix" || { rc=1; failed="${failed} doh"; }
     if [ -f "${backup_file}/doh-fix" ]; then
-        cp -p "${backup_file}/doh-fix" "${ZAPRET2_DIR}/.z2m-doh-fix" || rc=1
+        cp -p "${backup_file}/doh-fix" "${ZAPRET2_DIR}/.z2m-doh-fix" || { rc=1; failed="${failed} doh"; }
     fi
     if [ "$(cat "${backup_file}/status")" = running ]; then
-        zapret_start || rc=1
+        # nfqws2 can need a moment after a crash; one retry covers a slow start
+        # without leaving the user with a stopped service and a scary message.
+        if ! zapret_start; then
+            sleep 2
+            zapret_start || { rc=1; failed="${failed} start"; }
+        fi
     fi
     # sync_config may regenerate this file during start. Restore exact bytes too.
     if [ -f "${backup_file}/config" ]; then
-        cp -p "${backup_file}/config" "${ZAPRET2_CONFIG}" || rc=1
+        cp -p "${backup_file}/config" "${ZAPRET2_CONFIG}" || { rc=1; failed="${failed} config-final"; }
     fi
     if [ "${rc}" -eq 0 ]; then
         rm -r "${backup_file}"
         return 0
     fi
-    printf 'Откат не завершён. Резервная копия: %s\n' "${backup_file}" >&2
+    printf 'Откат не завершён (шаги:%s). Резервная копия: %s\n' "${failed}" "${backup_file}" >&2
+    zapret_log_hint
     return 1
 }
 
@@ -740,6 +765,9 @@ zapret_set_opt() {
         rm -r "${opt_backup}"
         return 0
     fi
+    # Show why nfqws2 refused the strategy before rolling it back: the reason
+    # lives in syslog, not in the exit code.
+    zapret_log_hint
     zapret_restore_config "${opt_backup}" || exit 1
     return 1
 }
