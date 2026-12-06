@@ -21,14 +21,14 @@ catalog_get_name() {
         7) echo "Комбо — окно (wssize)" ;;
         8) echo "Discord — голос (STUN + IP Discovery)" ;;
         9) echo "Discord — адаптивный (circular, эксперим.)" ;;
-        10) echo "YT: fake + disorder веер (gVideo)" ;;
-        11) echo "YT: seqovl 8 по midsld (gVideo)" ;;
-        12) echo "YT: wssize + disorder (gVideo)" ;;
-        13) echo "YT: fakeddisorder md5sig (gVideo)" ;;
-        14) echo "YT: fakeddisorder bad ack (gVideo)" ;;
-        15) echo "YT: disorder host/sniext (gVideo)" ;;
-        16) echo "YT: disorder 1,midsld-1 (gVideo)" ;;
-        17) echo "YT: disorder endhost + md5sig (gVideo)" ;;
+        10) echo "YT (эксп.): fake + disorder веер (gVideo)" ;;
+        11) echo "YT (эксп.): seqovl 8 по midsld (gVideo)" ;;
+        12) echo "YT (эксп.): wssize + disorder (gVideo)" ;;
+        13) echo "YT (эксп.): fakeddisorder md5sig (gVideo)" ;;
+        14) echo "YT (эксп.): fakeddisorder bad ack (gVideo)" ;;
+        15) echo "YT (эксп.): disorder host/sniext (gVideo)" ;;
+        16) echo "YT (эксп.): disorder 1,midsld-1 (gVideo)" ;;
+        17) echo "YT (эксп.): disorder endhost + md5sig (gVideo)" ;;
         *) echo "Unknown" ;;
     esac
 }
@@ -44,14 +44,14 @@ catalog_get_tagline() {
         7) echo "Дробит ответ сервера" ;;
         8) echo "Только голос Discord" ;;
         9) echo "Подбирает способ на ходу" ;;
-        10) echo "Страница и видео — разными правилами" ;;
-        11) echo "Перекрытие по середине домена" ;;
-        12) echo "Дробление окна ответа CDN" ;;
-        13) echo "Ложный разрыв с MD5" ;;
-        14) echo "Ложный разрыв с битым ACK" ;;
-        15) echo "Веер по SNI и хосту" ;;
-        16) echo "Минимальный disorder для CDN" ;;
-        17) echo "Хвост домена + повторы" ;;
+        10) echo "Эксперим. адаптация v1→v2: Страница и видео — разными правилами" ;;
+        11) echo "Эксперим. адаптация v1→v2: Перекрытие по середине домена" ;;
+        12) echo "Эксперим. адаптация v1→v2: Дробление окна ответа CDN" ;;
+        13) echo "Эксперим. адаптация v1→v2: Ложный разрыв с MD5" ;;
+        14) echo "Эксперим. адаптация v1→v2: Ложный разрыв с битым ACK" ;;
+        15) echo "Эксперим. адаптация v1→v2: Веер по SNI и хосту" ;;
+        16) echo "Эксперим. адаптация v1→v2: Минимальный disorder для CDN" ;;
+        17) echo "Эксперим. адаптация v1→v2: Хвост домена + повторы" ;;
         *) echo "" ;;
     esac
 }

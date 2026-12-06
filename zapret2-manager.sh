@@ -319,6 +319,15 @@ manual_catalog_menu() {
                 local chosen_name chosen_opt
                 chosen_name=$(catalog_get_name "${sel}")
                 chosen_opt=$(catalog_get_opt "${sel}")
+                if [ "${sel}" -ge 10 ]; then
+                    tui_warn "Экспериментальная связка: адаптация стратегий zapret v1 под nfqws2."
+                    local confirm_apply
+                    confirm_apply=$(tui_prompt "Применить без предварительного теста? Надёжнее: z2m -yt [y/N]" "N")
+                    case "${confirm_apply}" in
+                        y|Y|yes|YES) ;;
+                        *) tui_info "Отменено."; return 0 ;;
+                    esac
+                fi
                 tui_info "Применяем стратегию: «${chosen_name}»..."
                 if zapret_set_opt "${chosen_opt}"; then
                     tui_success "Стратегия успешно применена!"
