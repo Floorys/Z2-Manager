@@ -192,27 +192,57 @@ zapret_detect_system_arch() {
 }
 
 # Download a file using curl or wget with retries and timeout
+# Last human-readable download error, shown instead of "check your internet".
+UPDATER_LAST_ERROR=""
+
 updater_download() {
     local url="$1"
     local dest="$2"
+    local part="${dest}.part.$$" errfile="${Z2M_TMP:-/tmp}/dl.$$.err" rc=1
 
-    local part="${dest}.part.$$"
-    rm -f "${dest}" "${part}" 2>/dev/null
+    UPDATER_LAST_ERROR=""
+    rm -f "${dest}" "${part}" "${errfile}" 2>/dev/null
     if command -v curl >/dev/null 2>&1; then
-        if curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 8 -m 60 "${url}" -o "${part}" 2>/dev/null; then
+        # --retry covers transient GitHub 5xx/resets; the error file keeps the
+        # real reason (TLS, 404, timeout) instead of hiding it in /dev/null.
+        if curl -fsSL --retry 2 --retry-delay 1 \
+            --proto '=https' --proto-redir '=https' \
+            --connect-timeout 8 -m 60 "${url}" -o "${part}" 2>"${errfile}"; then
             mv -f "${part}" "${dest}"
-        else
-            rm -f "${part}" 2>/dev/null
+            rm -f "${errfile}" 2>/dev/null
+            return 0
         fi
+        UPDATER_LAST_ERROR=$(tail -n 2 "${errfile}" 2>/dev/null | tr '\n' ' ')
     fi
     if [ ! -s "${dest}" ] && command -v wget >/dev/null 2>&1; then
-        if wget -q --timeout=30 -O "${part}" "${url}" 2>/dev/null; then
+        if wget -q --timeout=30 -O "${part}" "${url}" 2>"${errfile}"; then
             mv -f "${part}" "${dest}"
-        else
-            rm -f "${part}" 2>/dev/null
+            rm -f "${errfile}" 2>/dev/null
+            return 0
         fi
+        [ -n "${UPDATER_LAST_ERROR}" ] || UPDATER_LAST_ERROR=$(tail -n 2 "${errfile}" 2>/dev/null | tr '\n' ' ')
     fi
+    rm -f "${part}" "${errfile}" 2>/dev/null
     [ -s "${dest}" ]
+}
+
+# Last-resort self-update path: raw.githubusercontent.com serves repository
+# files without the github.com -> codeload.github.com redirect that some ISPs
+# reset. MANIFEST lists every tracked path; each file is fetched separately.
+updater_download_raw_tree() {
+    local dest="$1" repo="$2" raw manifest path
+    command -v curl >/dev/null 2>&1 || return 1
+    raw="https://raw.githubusercontent.com/${repo}/main"
+    manifest=$(curl -fsSL --proto '=https' --connect-timeout 8 -m 20 "${raw}/MANIFEST" 2>/dev/null) || return 1
+    [ -n "${manifest}" ] || return 1
+    mkdir -p "${dest}" || return 1
+    printf '%s\n' "${manifest}" | while IFS= read -r path; do
+        case "${path}" in ''|'#'*) continue ;; esac
+        mkdir -p "${dest}/$(dirname "${path}")" || exit 1
+        curl -fsSL --proto '=https' --connect-timeout 8 -m 30 \
+            "${raw}/${path}" -o "${dest}/${path}" 2>/dev/null || exit 1
+    done || return 1
+    [ -f "${dest}/zapret2-manager.sh" ]
 }
 
 # Run Zapret2 package upgrade
@@ -476,9 +506,9 @@ run_self_update() {
 
     tui_banner
     tui_header "Обновление Zapret2-Manager"
-    tui_info "Загрузка актуальной версии из репозитория ${Z2M_GITHUB_REPO:-Floorys/Z2-Manager}..."
+    local repo="${Z2M_GITHUB_REPO:-Floorys/Z2-Manager}"
+    tui_info "Загрузка актуальной версии из репозитория ${repo}..."
 
-    local update_url="https://github.com/${Z2M_GITHUB_REPO:-Floorys/Z2-Manager}/archive/refs/heads/main.tar.gz"
     z2m_prepare_runtime || return 1
     local tmp_tar
     # BusyBox mktemp requires the template to END with XXXXXX; a suffix after
@@ -492,23 +522,38 @@ run_self_update() {
         return 1
     fi
 
-    if ! updater_download "${update_url}" "${tmp_tar}"; then
-        tui_error "Не удалось скачать архив обновления. Проверьте соединение с интернетом."
-        rm -rf "${tmp_tar}" "${tmp_dir}" 2>/dev/null
-        return 1
+    # github.com redirects the archive to codeload.github.com, which some ISPs
+    # block or reset even when the rest of GitHub works. Try the redirect
+    # target and the API tarball directly before giving up.
+    local archive_urls downloaded=0 url src_folder=""
+    archive_urls="https://github.com/${repo}/archive/refs/heads/main.tar.gz"
+    archive_urls="${archive_urls} https://codeload.github.com/${repo}/tar.gz/refs/heads/main"
+    archive_urls="${archive_urls} https://api.github.com/repos/${repo}/tarball/main"
+    for url in ${archive_urls}; do
+        if updater_download "${url}" "${tmp_tar}"; then
+            downloaded=1
+            break
+        fi
+    done
+
+    if [ "${downloaded}" -eq 1 ]; then
+        tui_info "Распаковка новой версии..."
+        if ! tar -xzf "${tmp_tar}" -C "${tmp_dir}" 2>/dev/null; then
+            tui_error "Архив скачан, но не распаковывается: ${UPDATER_LAST_ERROR:-битый архив}."
+            rm -rf "${tmp_tar}" "${tmp_dir}" 2>/dev/null
+            return 1
+        fi
+        src_folder=$(find "${tmp_dir}" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | head -n1)
+    else
+        tui_warn "Архив GitHub недоступен (${UPDATER_LAST_ERROR:-нет ответа}). Пробую пофайловую загрузку с raw.githubusercontent.com..."
+        if updater_download_raw_tree "${tmp_dir}/Z2-Manager-main" "${repo}"; then
+            src_folder="${tmp_dir}/Z2-Manager-main"
+        fi
     fi
 
-    tui_info "Распаковка новой версии..."
-    if ! tar -xzf "${tmp_tar}" -C "${tmp_dir}" 2>/dev/null; then
-        tui_error "Ошибка распаковки архива обновления."
-        rm -rf "${tmp_tar}" "${tmp_dir}" 2>/dev/null
-        return 1
-    fi
-
-    local src_folder
-    src_folder=$(find "${tmp_dir}" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | head -n1)
     if [ -z "${src_folder}" ] || [ ! -f "${src_folder}/zapret2-manager.sh" ]; then
-        tui_error "Структура обновленного архива некорректна."
+        tui_error "Не удалось скачать обновление. Ошибка загрузки: ${UPDATER_LAST_ERROR:-нет ответа от GitHub}."
+        tui_info "Проверьте вручную: curl -v -L https://github.com/${repo}/archive/refs/heads/main.tar.gz -o /tmp/z2m.tar.gz"
         rm -rf "${tmp_tar}" "${tmp_dir}" 2>/dev/null
         return 1
     fi

@@ -917,6 +917,22 @@ mktemp_templates_are_portable() (
 )
 check "mktemp templates end with XXXXXX (BusyBox rejects a suffix)" mktemp_templates_are_portable
 
+manifest_covers_repo() (
+    [ -f "${ROOT}/MANIFEST" ] || return 1
+    if [ -d "${ROOT}/.git" ] && command -v git >/dev/null 2>&1; then
+        local tracked
+        tracked=$(git -C "${ROOT}" ls-files 2>/dev/null) || return 1
+        [ -n "${tracked}" ] || return 1
+        printf '%s\n' "${tracked}" | while IFS= read -r f; do
+            grep -qxF "${f}" "${ROOT}/MANIFEST" || exit 1
+        done || return 1
+    fi
+    while IFS= read -r f; do
+        [ -z "${f}" ] || [ -f "${ROOT}/${f}" ] || return 1
+    done < "${ROOT}/MANIFEST"
+)
+check "MANIFEST covers the repository for the raw update fallback" manifest_covers_repo
+
 tui_pad_utf8_width() (
     local a b
     a=$(tui_pad "Комбо" 10)
