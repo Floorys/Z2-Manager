@@ -200,7 +200,17 @@ BlockCheck2 — штатный тест из пакета zapret2 (`/opt/zapret2
 - профиль `--hostlist-domains=googlevideo.com` стоит **до** YouTube-профиля и лечит только видеопоток;
 - YouTube-профиль из `zapret-hosts-youtube.txt` достаёт страницу, превью и всё остальное.
 
-Стратегии адаптированы из набора [StressOzz/Zapret-Manager](https://github.com/StressOzz/Zapret-Manager) (`StrYoutube` + `StrGVideo`) под Lua-синтаксис zapret2: `--dpi-desync=multisplit` → `--lua-desync=multisplit`, `split-pos` → `pos`, `split-seqovl` → `seqovl`, fooling `ts/md5sig/badseq/badack` → `tcp_ts` / `tcp_md5` / `tcp_seq` / `tcp_ack`, `ip-id=zero` → `ip_id=zero`. Это не дословный перенос: v1 и v2 по-разному обрабатывают fake/reasm, поэтому параметры подобраны под v2.
+Стратегии адаптированы из набора [StressOzz/Zapret-Manager](https://github.com/StressOzz/Zapret-Manager) (`StrYoutube` + `StrGVideo`) под Lua-синтаксис zapret2: `--dpi-desync=multisplit` → `--lua-desync=multisplit`, `split-pos` → `pos`, `split-seqovl` → `seqovl`, fooling `ts/md5sig/badseq/badack` → `tcp_ts` / `tcp_md5` / `tcp_seq` / `tcp_ack`, `ip-id=zero` → `ip_id=zero`. Это не дословный перенос: v1 и v2 по-разному обрабатывают fake/reasm, поэтому параметры подобраны под v2. В названиях сохранены исходные метки (`gVideo1`, `gVideo4`, …), чтобы сверяться со списком StressOzz.
+
+**Смешивание YouTube-части при общем подборе (`z2m -a`)**
+
+Общий автоподбор теперь не наследует YouTube-профиль случайной комбинации:
+
+1. Сначала отдельно тестируется YouTube-пак (10–17) по метрике «страница + превью + реальное видео», выбирается лучшая пара.
+2. Её фрагменты (страница + `googlevideo`) подставляются во **все** кандидаты общего перебора.
+3. Победитель выбирается по общему счёту — то есть лучший Discord/fallback сочетается с уже лучшей YouTube-частью.
+
+Итоговая строка сообщает, откуда взяты части: «Дискорд-профиль из #N, YouTube-часть из #M».
 
 Проверять их удобно режимом «только YouTube» — он гоняет каждый вариант по странице, превью и реальному видеопотоку:
 

@@ -708,6 +708,34 @@ catalog_youtube_pack() (
 )
 check "catalog ships eight YouTube/googlevideo strategies with a separate CDN profile" catalog_youtube_pack
 
+catalog_fragments_capture() (
+    fixture
+    mkdir -p "${ZAPRET2_IPSET_DIR}"
+    : > "${ZAPRET2_IPSET_DIR}/zapret-hosts-youtube.txt"
+    local frag
+    frag=$(catalog_get_fragments 1) || return 1
+    printf '%s\n' "${frag}" | sed -n 1p | grep -q 'hostfakesplit' || return 1
+    # entry 10 carries its own googlevideo fragment on the fifth line
+    frag=$(catalog_get_fragments 10) || return 1
+    [ -n "$(printf '%s\n' "${frag}" | sed -n 5p)" ]
+)
+check "catalog exposes per-entry fragments for mixing" catalog_fragments_capture
+
+autoselect_mixes_youtube() (
+    fixture
+    mkdir -p "${ZAPRET2_IPSET_DIR}"
+    : > "${ZAPRET2_IPSET_DIR}/zapret-hosts-youtube.txt"
+    AUTOSELECT_YT_FRAGS=$(printf '%s\n' 'dcY' '--lua-desync=TESTYT' 'fbY' '--lua-desync=TESTVOICE' '--lua-desync=TESTGV')
+    AUTOSELECT_YT_IDX=99
+    local opt
+    opt=$(autoselect_build_opt 1) || return 1
+    echo "${opt}" | grep -q -- '--lua-desync=TESTYT' || return 1
+    echo "${opt}" | grep -q -- '--lua-desync=TESTGV' || return 1
+    echo "${opt}" | grep -q -- '--hostlist-domains=googlevideo.com' || return 1
+    echo "${opt}" | grep -q -- 'discord_ip_discovery'
+)
+check "autoselect splices the best YouTube pair into a general candidate" autoselect_mixes_youtube
+
 service_enable_toggle() (
     fixture
     UCI_CONFIG="${CASE_DIR}/uci_cfg"

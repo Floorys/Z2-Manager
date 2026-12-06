@@ -10,6 +10,22 @@
 
 CATALOG_COUNT=17
 
+# Five raw fragments of an entry (discord, youtube, fallback, voice, gvideo),
+# one per line. Captured through combo_build_args so the autoselect can mix the
+# Discord part of one entry with the YouTube part of another.
+catalog_get_fragments() {
+    local idx="$1" capture="${Z2M_TMP:-/tmp}/catalog_frag.$$"
+    rm -f "${capture}" 2>/dev/null
+    CATALOG_CAPTURE="${capture}"
+    export CATALOG_CAPTURE
+    catalog_get_opt "${idx}" >/dev/null 2>&1
+    unset CATALOG_CAPTURE
+    if [ -s "${capture}" ]; then
+        cat "${capture}"
+    fi
+    rm -f "${capture}" 2>/dev/null
+}
+
 catalog_get_name() {
     case "$1" in
         1) echo "Комбо (рекомендуемый)" ;;
@@ -21,14 +37,14 @@ catalog_get_name() {
         7) echo "Комбо — окно (wssize)" ;;
         8) echo "Discord — голос (STUN + IP Discovery)" ;;
         9) echo "Discord — адаптивный (circular, эксперим.)" ;;
-        10) echo "YT (эксп.): fake + disorder веер (gVideo)" ;;
-        11) echo "YT (эксп.): seqovl 8 по midsld (gVideo)" ;;
-        12) echo "YT (эксп.): wssize + disorder (gVideo)" ;;
-        13) echo "YT (эксп.): fakeddisorder md5sig (gVideo)" ;;
-        14) echo "YT (эксп.): fakeddisorder bad ack (gVideo)" ;;
-        15) echo "YT (эксп.): disorder host/sniext (gVideo)" ;;
-        16) echo "YT (эксп.): disorder 1,midsld-1 (gVideo)" ;;
-        17) echo "YT (эксп.): disorder endhost + md5sig (gVideo)" ;;
+        10) echo "YT (эксп.) gVideo1: fake + disorder" ;;
+        11) echo "YT (эксп.) gVideo4: seqovl 8" ;;
+        12) echo "YT (эксп.) gVideo3: wssize + disorder" ;;
+        13) echo "YT (эксп.) gVideo9: fakeddisorder md5" ;;
+        14) echo "YT (эксп.) gVideo10: fakeddisorder bad ack" ;;
+        15) echo "YT (эксп.) gVideo2: disorder host/sniext" ;;
+        16) echo "YT (эксп.) gVideo12: disorder 1,midsld-1" ;;
+        17) echo "YT (эксп.) gVideo5: disorder endhost+md5" ;;
         *) echo "Unknown" ;;
     esac
 }
@@ -44,14 +60,14 @@ catalog_get_tagline() {
         7) echo "Дробит ответ сервера" ;;
         8) echo "Только голос Discord" ;;
         9) echo "Подбирает способ на ходу" ;;
-        10) echo "Эксперим. адаптация v1→v2: Страница и видео — разными правилами" ;;
-        11) echo "Эксперим. адаптация v1→v2: Перекрытие по середине домена" ;;
-        12) echo "Эксперим. адаптация v1→v2: Дробление окна ответа CDN" ;;
-        13) echo "Эксперим. адаптация v1→v2: Ложный разрыв с MD5" ;;
-        14) echo "Эксперим. адаптация v1→v2: Ложный разрыв с битым ACK" ;;
-        15) echo "Эксперим. адаптация v1→v2: Веер по SNI и хосту" ;;
-        16) echo "Эксперим. адаптация v1→v2: Минимальный disorder для CDN" ;;
-        17) echo "Эксперим. адаптация v1→v2: Хвост домена + повторы" ;;
+        10) echo "Эксперим. gVideo1: страница и видео разными правилами" ;;
+        11) echo "Эксперим. gVideo4: перекрытие по середине домена" ;;
+        12) echo "Эксперим. gVideo3: дробление окна ответа CDN" ;;
+        13) echo "Эксперим. gVideo9: ложный разрыв с MD5" ;;
+        14) echo "Эксперим. gVideo10: ложный разрыв с битым ACK" ;;
+        15) echo "Эксперим. gVideo2: веер по SNI и хосту" ;;
+        16) echo "Эксперим. gVideo12: минимальный disorder для CDN" ;;
+        17) echo "Эксперим. gVideo5: хвост домена + повторы" ;;
         *) echo "" ;;
     esac
 }

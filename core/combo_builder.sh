@@ -188,6 +188,15 @@ combo_build_args() {
     local voice_desync="${4:---payload=discord_ip_discovery,stun --lua-desync=fake:blob=0x00000000000000000000000000000000:repeats=2}"
     local gvideo_tls="${5:-}"
 
+    # Optional capture for the autoselect: lets it mix the Discord part of one
+    # catalog entry with the YouTube/googlevideo part of another instead of
+    # parsing the assembled argument string.
+    if [ -n "${CATALOG_CAPTURE:-}" ]; then
+        printf '%s\n%s\n%s\n%s\n%s\n' \
+            "${discord_tls}" "${youtube_tls}" "${3:-}" "${4:-}" "${gvideo_tls}" \
+            > "${CATALOG_CAPTURE}" 2>/dev/null
+    fi
+
     local hostlist_discord="${ZAPRET2_IPSET_DIR}/zapret-hosts-discord.txt"
     local hostlist_youtube="${ZAPRET2_IPSET_DIR}/zapret-hosts-youtube.txt"
     local hostlist_exclude="${ZAPRET2_IPSET_DIR}/zapret-hosts-user-exclude.txt"
