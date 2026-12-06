@@ -745,6 +745,29 @@ service_run_is_not_enable() {
 }
 check "start, stop and strategy apply never flip the autostart flag" service_run_is_not_enable
 
+config_recreated_from_default() (
+    fixture
+    ZAPRET2_CONFIG_DEF="${CASE_DIR}/config.default"
+    cp "${ZAPRET2_CONFIG}" "${ZAPRET2_CONFIG_DEF}"
+    rm -f "${ZAPRET2_CONFIG}"
+    zapret_ensure_config || return 1
+    [ -f "${ZAPRET2_CONFIG}" ] && grep -q 'NFQWS2_OPT=' "${ZAPRET2_CONFIG}"
+)
+check "missing zapret2 config is recreated from config.default" config_recreated_from_default
+
+config_restore_never_deletes() (
+    fixture
+    ZAPRET2_CONFIG_DEF="${CASE_DIR}/config.default"
+    cp "${ZAPRET2_CONFIG}" "${ZAPRET2_CONFIG_DEF}"
+    local saved
+    saved=$(zapret_backup_config) || return 1
+    [ -f "${saved}/config" ] || return 1
+    rm -f "${ZAPRET2_CONFIG}"
+    zapret_restore_config "${saved}" || return 1
+    [ -f "${ZAPRET2_CONFIG}" ]
+)
+check "rollback never leaves the service without a flat config" config_restore_never_deletes
+
 test_current_strategy_renders_ok() (
     fixture
     DIAGNOSTIC_HOSTS="test.host"

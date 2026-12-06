@@ -119,6 +119,16 @@ z2m_bootstrap() {
             rm -r "${Z2M_TMP}/operation.lock" 2>/dev/null
         fi
     fi
+
+    # An interrupted package update can leave /opt/zapret2/config missing; the
+    # init script then refuses to start with "Wrong main config". Recover it.
+    if [ -d "${ZAPRET2_DIR}" ] && [ ! -f "${ZAPRET2_CONFIG}" ]; then
+        if zapret_ensure_config; then
+            tui_warn "Файл ${ZAPRET2_CONFIG} отсутствовал — восстановлен из config.default, значения подтянуты из UCI."
+        else
+            tui_warn "Файл ${ZAPRET2_CONFIG} и config.default отсутствуют. Переустановите пакет zapret2 (меню 10 / z2m -uz)."
+        fi
+    fi
 }
 
 # 1. Меню управления службой Zapret2

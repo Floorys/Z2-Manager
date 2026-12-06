@@ -333,10 +333,27 @@ zapret_is_enabled() {
     return 1
 }
 
+# The zapret2 init wrapper sources /opt/zapret2/config on every invocation.
+# An interrupted package update or a manual cleanup can leave it missing
+# ("Wrong main config"), after which every strategy apply fails. Recreate it
+# from config.default and pull the user's values back from UCI.
+zapret_ensure_config() {
+    [ -f "${ZAPRET2_CONFIG}" ] && return 0
+    [ -f "${ZAPRET2_CONFIG_DEF}" ] || return 1
+    cp -f "${ZAPRET2_CONFIG_DEF}" "${ZAPRET2_CONFIG}" || return 1
+    if [ -f "${ZAPRET2_SYNC}" ]; then
+        chmod +x "${ZAPRET2_SYNC}" 2>/dev/null
+        "${ZAPRET2_SYNC}" >/dev/null 2>&1 || true
+    fi
+    return 0
+}
+
 # Snapshot both representations and the original service state. Never guess the
 # backup format from its contents: arbitrary user options can contain any text.
 zapret_backup_config() {
     z2m_prepare_runtime || return 1
+    # A snapshot without a config must not make a later rollback delete it.
+    zapret_ensure_config || true
     local backup_file
     backup_file=$(mktemp -d "${Z2M_TMP}/snapshot.XXXXXX") || return 1
     zapret_status > "${backup_file}/status"
@@ -394,7 +411,9 @@ zapret_restore_config() {
     if [ -f "${backup_file}/config" ]; then
         cp -p "${backup_file}/config" "${ZAPRET2_CONFIG}" || { rc=1; failed="${failed} config"; }
     else
-        rm -f "${ZAPRET2_CONFIG}" || { rc=1; failed="${failed} config"; }
+        # The snapshot was taken without a config file. Deleting the live one
+        # would leave the whole service unbootable, so recreate it instead.
+        zapret_ensure_config || { rc=1; failed="${failed} config-missing"; }
     fi
     local custom="${ZAPRET2_DIR}/init.d/openwrt/custom.d/50-script.sh"
     rm -f "${custom}" || { rc=1; failed="${failed} custom"; }
@@ -784,6 +803,10 @@ zapret_set_opt_raw() {
     esac
     [ -n "${new_opt}" ] || return 2
     local rc=0
+
+    # Without the flat config nothing can start: fail here instead of writing a
+    # half-config and letting the init script report "Wrong main config".
+    zapret_ensure_config || return 1
 
     # Automatically ensure full ports are active so Discord and Web traffic are intercepted
     zapret_ensure_full_ports || return 1
