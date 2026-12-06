@@ -248,7 +248,7 @@ strategy_menu() {
         tui_banner
         tui_header "Подбор и тестирование стратегий"
 
-        printf "  1. Автоподбор из каталога           %b(быстрая проверка 9 проверенных стратегий)%b\n" "${DGRAY}" "${NC}"
+        printf "  1. Автоподбор из каталога           %b(быстрая проверка %s проверенных стратегий)%b\n" "${DGRAY}" "${CATALOG_COUNT}" "${NC}"
         printf "  2. Двухпроходный генератор          %b(полный алгоритм Asterlike: Discord + YouTube)%b\n" "${DGRAY}" "${NC}"
         printf "  3. Тестирование только YouTube      %b(подбор стратегии для видео и googlevideo)%b\n" "${DGRAY}" "${NC}"
         printf "  4. Тестирование только Discord      %b(подбор стратегии для Gateway и CDN)%b\n" "${DGRAY}" "${NC}"
@@ -397,7 +397,7 @@ main_menu() {
 
         printf "  %b1.%b %bНастройка и служба Zapret2%b    %b(статус, запуск, перезапуск, автозапуск)%b\n" "${BOLD}" "${NC}" "${BLUE}" "${NC}" "${DGRAY}" "${NC}"
         printf "  %b2.%b %bПодбор и генерация стратегий%b  %b(генератор Asterlike, автоподбор, тесты)%b\n" "${BOLD}" "${NC}" "${MAGENTA}" "${NC}" "${DGRAY}" "${NC}"
-        printf "  %b3.%b %bКаталог готовых стратегий%b     %b(9 пресетов: General, Flowseal, VK...)%b\n" "${BOLD}" "${NC}" "${WHITE}" "${NC}" "${DGRAY}" "${NC}"
+        printf "  %b3.%b %bКаталог готовых стратегий%b     %b(%s пресетов: YouTube-пак, Flowseal, VK...)%b\n" "${BOLD}" "${NC}" "${WHITE}" "${NC}" "${DGRAY}" "${CATALOG_COUNT}" "${NC}"
         printf "  %b4.%b %bИсправление Discord Voice%b     %b(звонки, RTC, custom.d script #50)%b\n" "${BOLD}" "${NC}" "${MAGENTA}" "${NC}" "${DGRAY}" "${NC}"
         printf "  %b5.%b %bПорты перехвата и блок QUIC%b   %b(порты TCP/UDP, блок UDP 443 для YouTube)%b\n" "${BOLD}" "${NC}" "${CYAN}" "${NC}" "${DGRAY}" "${NC}"
         printf "  %b6.%b %bНастройка DNS и DoH%b           %b(Google, Quad9, Xbox, Malw, фикс DoH)%b\n" "${BOLD}" "${NC}" "${GREEN}" "${NC}" "${DGRAY}" "${NC}"

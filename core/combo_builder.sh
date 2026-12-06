@@ -180,11 +180,13 @@ combo_patch_doh_opt() {
 # $2: youtube_tls_desync
 # $3: fallback_tls_desync (optional, defaults to discord_tls)
 # $4: voice_desync (optional, defaults to Asterlike standard QUIC fake)
+# $5: googlevideo_tls_desync (optional, own profile for the video CDN)
 combo_build_args() {
     local discord_tls="$1"
     local youtube_tls="$2"
     local fallback_tls="${3:-$1}"
     local voice_desync="${4:---payload=discord_ip_discovery,stun --lua-desync=fake:blob=0x00000000000000000000000000000000:repeats=2}"
+    local gvideo_tls="${5:-}"
 
     local hostlist_discord="${ZAPRET2_IPSET_DIR}/zapret-hosts-discord.txt"
     local hostlist_youtube="${ZAPRET2_IPSET_DIR}/zapret-hosts-youtube.txt"
@@ -222,7 +224,15 @@ combo_build_args() {
     # Profile 1: Discord TLS
     opt="${opt} --new --filter-tcp=443-65535 --filter-l7=tls ${filter_dc} --out-range=-d10 --payload=tls_client_hello ${discord_tls}"
 
-    # Profile 2: YouTube TLS
+    # Profile 2a: Googlevideo TLS (video CDN). Must come before the YouTube
+    # profile: nfqws2 applies the first match, and the YouTube hostlist also
+    # contains googlevideo.com. A separate strategy for the stream is what the
+    # ported StressOzz set relies on.
+    if [ -n "${gvideo_tls}" ]; then
+        opt="${opt} --new --filter-tcp=443-65535 --filter-l7=tls --hostlist-domains=googlevideo.com --out-range=-d10 --payload=tls_client_hello ${gvideo_tls}"
+    fi
+
+    # Profile 2b: YouTube TLS
     opt="${opt} --new --filter-tcp=443-65535 --filter-l7=tls ${filter_yt} --out-range=-d10 --payload=tls_client_hello ${youtube_tls}"
 
     # Profile 3: Catch-all Fallback TLS (excluding sensitive RU domains)

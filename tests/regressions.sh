@@ -669,6 +669,45 @@ combo_http_profile() (
 )
 check "combo and standalone rules include HTTP 80 and all candidate blobs" combo_http_profile
 
+combo_gvideo_profile() (
+    fixture
+    mkdir -p "${ZAPRET2_IPSET_DIR}"
+    : > "${ZAPRET2_IPSET_DIR}/zapret-hosts-youtube.txt"
+    : > "${ZAPRET2_IPSET_DIR}/zapret-hosts-discord.txt"
+    local args
+    args=$(combo_build_args dc yt dc "" '--lua-desync=fakeddisorder:pos=midsld') || return 1
+    echo "${args}" | grep -q -- '--hostlist-domains=googlevideo.com' || return 1
+    echo "${args}" | grep -q -- '--lua-desync=fakeddisorder:pos=midsld' || return 1
+    # The CDN profile must be evaluated before the YouTube hostlist profile.
+    echo "${args}" | awk '{
+        gv = 0
+        for (i = 1; i <= NF; i++) {
+            if ($i ~ /hostlist-domains=googlevideo\.com/) gv = i
+            if ($i ~ /zapret-hosts-youtube\.txt/ && gv > 0) ok = 1
+        }
+        exit !ok
+    }'
+)
+check "googlevideo gets its own TLS profile before the YouTube hostlist" combo_gvideo_profile
+
+catalog_youtube_pack() (
+    fixture
+    mkdir -p "${ZAPRET2_IPSET_DIR}"
+    : > "${ZAPRET2_IPSET_DIR}/zapret-hosts-youtube.txt"
+    [ "${CATALOG_COUNT}" -eq 17 ] || return 1
+    local i=10 opt
+    while [ "${i}" -le 17 ]; do
+        opt=$(catalog_get_opt "${i}") || return 1
+        [ -n "${opt}" ] || return 1
+        case "${opt}" in *'"'*) return 1 ;; esac
+        echo "${opt}" | grep -q -- '--hostlist-domains=googlevideo.com' || return 1
+        echo "${opt}" | grep -q -- '--lua-desync=' || return 1
+        i=$((i + 1))
+    done
+    return 0
+)
+check "catalog ships eight YouTube/googlevideo strategies with a separate CDN profile" catalog_youtube_pack
+
 service_enable_toggle() (
     fixture
     UCI_CONFIG="${CASE_DIR}/uci_cfg"

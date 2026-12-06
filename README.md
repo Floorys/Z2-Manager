@@ -84,7 +84,7 @@ z2m
 
   1. 🛡️ Настройка и служба Zapret2    (статус, запуск, перезапуск, автозапуск)
   2. 🧬 Подбор и генерация стратегий  (динамический генератор, автоподбор, тесты)
-  3. 🎯 Каталог готовых стратегий     (9 пресетов: General, Flowseal, VK...)
+  3. 🎯 Каталог готовых стратегий     (17 пресетов: YouTube-пак, Flowseal, VK...)
   4. 🎧 Исправление Discord Voice     (звонки / RTC / custom.d script #50)
   5. 🌐 Порты перехвата TCP / UDP     (Cloudflare, Discord, игры: 80,443... / 443,50000...)
   6. 🔐 Настройка DNS и DoH           (Google, Quad9, Xbox, DNS.ru, Cloudflare)
@@ -187,6 +187,22 @@ BlockCheck2 — штатный тест из пакета zapret2 (`/opt/zapret2
 | **7. Комбо — окно (wssize)** | Multisplit + дробление окна ответа сервера (`wsize=1:scale=6`) | Для упрямых блокировок |
 | **8. Discord — голос (STUN + IP Discovery)** | Discord TLS-профиль и фейк для голосового UDP-трафика | Если подключается, но вечный пинг 5000 |
 | **9. Discord — адаптивный (circular)** | Ротация стратегий на лету при детекте RST (`fails=2`) | Экспериментальный самоподстраивающийся профиль |
+| **10–17. YouTube-пак** | Отдельная стратегия для страницы (`youtube.com`) и отдельная для потока (`googlevideo.com`): fake+disorder, seqovl 8, wssize, fakeddisorder с MD5/битым ACK, веер по host/sld/endhost | Страница открывается, а ролик не играет |
+
+### YouTube-пак: зачем две стратегии
+
+В zapret2 профили проверяются по порядку, и срабатывает **первый совпавший**. Раньше весь YouTube (страница + `googlevideo.com`) обрабатывался одним правилом из hostlist. У потока и страницы разное поведение DPI, поэтому в каталог добавлены 8 связок из двух профилей:
+
+- профиль `--hostlist-domains=googlevideo.com` стоит **до** YouTube-профиля и лечит только видеопоток;
+- YouTube-профиль из `zapret-hosts-youtube.txt` достаёт страницу, превью и всё остальное.
+
+Стратегии адаптированы из набора [StressOzz/Zapret-Manager](https://github.com/StressOzz/Zapret-Manager) (`StrYoutube` + `StrGVideo`) под Lua-синтаксис zapret2: `--dpi-desync=multisplit` → `--lua-desync=multisplit`, `split-pos` → `pos`, `split-seqovl` → `seqovl`, fooling `ts/md5sig/badseq/badack` → `tcp_ts` / `tcp_md5` / `tcp_seq` / `tcp_ack`, `ip-id=zero` → `ip_id=zero`. Это не дословный перенос: v1 и v2 по-разному обрабатывают fake/reasm, поэтому параметры подобраны под v2.
+
+Проверять их удобно режимом «только YouTube» — он гоняет каждый вариант по странице, превью и реальному видеопотоку:
+
+```sh
+z2m -yt
+```
 
 ---
 
