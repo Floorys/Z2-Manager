@@ -283,7 +283,9 @@ zapret_run_update() {
 
     local service_was_running=0 service_was_enabled=0
     zapret_is_running && service_was_running=1
-    [ -x "${ZAPRET2_INIT}" ] && "${ZAPRET2_INIT}" enabled >/dev/null 2>&1 && service_was_enabled=1
+    # run_on_boot is what the package trusts; the postinst sets it back to 1,
+    # so the user's autostart choice is captured and restored explicitly.
+    zapret_is_enabled && service_was_enabled=1
     cleanup_zapret_update() {
         rm -rf "${tmp_dir}" 2>/dev/null
     }
@@ -404,8 +406,10 @@ zapret_run_update() {
     fi
     if [ -f "${ZAPRET2_INIT}" ]; then
         if [ "${service_was_enabled}" -eq 1 ]; then
+            zapret_set_enabled 1
             "${ZAPRET2_INIT}" enable >/dev/null 2>&1
         else
+            zapret_set_enabled 0
             "${ZAPRET2_INIT}" disable >/dev/null 2>&1
         fi
     fi

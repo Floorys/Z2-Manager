@@ -19,6 +19,7 @@ probe_get_host_category() {
     local h="$1"
     case "${h}" in
         www.youtube.com)    echo "YouTube (Web)" ;;
+        m.youtube.com)      echo "YouTube (Mobile)" ;;
         googlevideo.com|redirector.googlevideo.com|manifest.googlevideo.com) echo "YouTube (Видео)" ;;
         youtubei.googleapis.com) echo "YouTube (API)" ;;
         i.ytimg.com)        echo "YouTube (Превью)" ;;
@@ -26,6 +27,7 @@ probe_get_host_category() {
         discord.com)        echo "Discord (Web)" ;;
         gateway.discord.gg) echo "Discord (Голос/GW)" ;;
         cdn.discordapp.com) echo "Discord (Медиа)" ;;
+        media.discordapp.net) echo "Discord (Медиа CDN)" ;;
         rutracker.org)      echo "РКН / RuTracker" ;;
         x.com)              echo "РКН / Twitter (X)" ;;
         instagram.com)      echo "РКН / Instagram" ;;
@@ -275,25 +277,38 @@ probe_host_list() {
 # Prints: "<0|1> <bytes> <KB/s>"; 1 only when size and speed thresholds pass.
 # ==============================================================================
 probe_youtube_video() {
-    local id="${1:-${Z2M_VIDEO_ID}}" url stats
+    local id="${1:-${Z2M_VIDEO_ID}}" url="" stats cache=""
     command -v curl >/dev/null 2>&1 || { echo "0 0 0"; return 1; }
 
     # Optional bind interface, kept as real arguments (never a split string).
     set --
     [ -z "${CURL_INTERFACE:-}" ] || set -- --interface "${CURL_INTERFACE}"
 
-    # The signed stream URL sits in the player response as JSON: escaped
-    # slashes and & as \u0026, all on one long line. De-escape, then take the
-    # last quoted videoplayback URL of that line.
-    url=$(curl -sS -L -m 6 -A "${BROWSER_UA}" "$@" \
-        "https://www.youtube.com/watch?v=${id}&bpctr=9999999999&has_verified=1" 2>/dev/null \
-        | tr -d '\r' \
-        | sed 's|\\u0026|\&|g; s|\\/|/|g' \
-        | sed -n 's|.*"\(https://[^"]*googlevideo\.com/videoplayback[^"]*\)".*|\1|p' \
-        | head -n 1)
+    # Autoselect probes the same clip dozens of times. The signed URL stays
+    # valid for hours, so reuse it within the run and skip the watch page
+    # (1-2 s) on every next measurement. Fresh after 60 minutes.
+    z2m_prepare_runtime 2>/dev/null
+    [ -n "${Z2M_TMP:-}" ] && cache="${Z2M_TMP}/yt_url_${id}"
+    if [ -n "${cache}" ] && [ -s "${cache}" ] \
+        && [ -n "$(find "${cache}" -mmin -60 2>/dev/null)" ]; then
+        url=$(cat "${cache}" 2>/dev/null)
+    fi
     case "${url}" in
         https://*) ;;
-        *) echo "0 0 0"; return 1 ;;
+        *)
+            # The signed stream URL sits in the player response as JSON:
+            # escaped slashes and & as \u0026, all on one long line.
+            url=$(curl -sS -L -m 6 -A "${BROWSER_UA}" "$@" \
+                "https://www.youtube.com/watch?v=${id}&bpctr=9999999999&has_verified=1" 2>/dev/null \
+                | tr -d '\r' \
+                | sed 's|\\u0026|\&|g; s|\\/|/|g' \
+                | sed -n 's|.*"\(https://[^"]*googlevideo\.com/videoplayback[^"]*\)".*|\1|p' \
+                | head -n 1)
+            case "${url}" in
+                https://*) [ -n "${cache}" ] && printf '%s\n' "${url}" > "${cache}" 2>/dev/null ;;
+                *) echo "0 0 0"; return 1 ;;
+            esac
+            ;;
     esac
 
     # Partial GET only: the probe must not download more than the gate needs.

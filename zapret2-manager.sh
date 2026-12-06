@@ -171,6 +171,7 @@ service_menu() {
                 tui_info "Запуск службы zapret2..."
                 if zapret_start; then
                     tui_success "Служба успешно запущена."
+                    tui_info "Автозапуск при старте роутера не изменён (пункты 5/6)."
                 else
                     tui_error "Не удалось запустить службу zapret2!"
                     tui_info "Для диагностики выполните: logread | grep -i nfqws"
@@ -180,7 +181,8 @@ service_menu() {
             2)
                 tui_info "Остановка службы zapret2..."
                 if zapret_stop; then
-                    tui_success "Служба успешно остановлена и отключена (NFQWS2_ENABLE=0)."
+                    zapret_set_enabled 0
+                    tui_success "Служба остановлена, автозапуск отключён (run_on_boot=0)."
                 else
                     tui_error "Не удалось остановить процесс nfqws2!"
                     tui_info "Для диагностики выполните: logread | grep -i nfqws"
@@ -205,20 +207,30 @@ service_menu() {
                 tui_pause
                 ;;
             5)
+                # run_on_boot must be set before init.d enable: the zapret2
+                # wrapper refuses to enable while the UCI veto is off.
+                zapret_set_enabled 1
                 [ -f /etc/init.d/zapret2 ] && /etc/init.d/zapret2 enable >/dev/null 2>&1
                 [ -f /etc/init.d/zapret ] && /etc/init.d/zapret enable >/dev/null 2>&1
-                zapret_set_enabled 1
-                tui_success "Автозапуск включен."
+                if zapret_is_enabled; then
+                    tui_success "Автозапуск включён (run_on_boot=1)."
+                else
+                    tui_warn "Не удалось включить автозапуск: проверьте uci show zapret2."
+                fi
                 tui_pause
                 ;;
             6)
+                zapret_set_enabled 0
                 [ -f /etc/init.d/zapret2 ] && /etc/init.d/zapret2 disable >/dev/null 2>&1
                 [ -f /etc/init.d/zapret ] && /etc/init.d/zapret disable >/dev/null 2>&1
-                zapret_set_enabled 0
-                tui_warn "Автозапуск отключен (NFQWS2_ENABLE=0)."
                 if zapret_is_running; then
                     tui_info "Останавливаем активную службу zapret2..."
                     zapret_stop
+                fi
+                if zapret_is_enabled || zapret_is_running; then
+                    tui_warn "Полностью отключить не удалось: проверьте uci show zapret2 и logread."
+                else
+                    tui_success "Автозапуск отключён (run_on_boot=0), служба остановлена."
                 fi
                 tui_pause
                 ;;

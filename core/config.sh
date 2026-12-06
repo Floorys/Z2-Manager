@@ -90,7 +90,7 @@ Z2M_PROBE_TIMEOUT="${Z2M_PROBE_TIMEOUT:-2}"
 # Probe hosts concurrently (1) or strictly sequentially (0) for very weak routers.
 Z2M_PROBE_PARALLEL="${Z2M_PROBE_PARALLEL:-1}"
 # Maximum concurrent probe processes when parallel is enabled (safe batching)
-Z2M_PROBE_MAX_JOBS="${Z2M_PROBE_MAX_JOBS:-3}"
+Z2M_PROBE_MAX_JOBS="${Z2M_PROBE_MAX_JOBS:-6}"
 # Pause (seconds) between measurement repeats inside generator/autoselect.
 Z2M_PROBE_REPEAT_DELAY="${Z2M_PROBE_REPEAT_DELAY:-1}"
 # Pause (seconds) after a service restart before probing the new strategy.
@@ -111,15 +111,15 @@ Z2M_VIDEO_TIMEOUT="${Z2M_VIDEO_TIMEOUT:-6}"
 # YouTube video is not served by youtube.com but by *.googlevideo.com, and the
 # signed stream URL cannot be guessed, so the video itself is measured by
 # probe_youtube_video() instead of a host check.
-DISCORD_PROBE_HOSTS="discord.com gateway.discord.gg cdn.discordapp.com"
-YOUTUBE_PROBE_HOSTS="www.youtube.com i.ytimg.com"
+DISCORD_PROBE_HOSTS="discord.com gateway.discord.gg cdn.discordapp.com media.discordapp.net"
+YOUTUBE_PROBE_HOSTS="www.youtube.com m.youtube.com youtubei.googleapis.com i.ytimg.com"
 BLOCKED_PROBE_HOSTS="rutracker.org x.com instagram.com"
 
 # Benchmark domain suite for auto-selection (YouTube + Discord + RKN blocked)
-ALL_PROBE_HOSTS="www.youtube.com i.ytimg.com discord.com gateway.discord.gg rutracker.org"
+ALL_PROBE_HOSTS="www.youtube.com youtubei.googleapis.com discord.com gateway.discord.gg rutracker.org x.com"
 
-# Full Diagnostic suite (11 domains across YouTube, Discord, RKN blocks & connection control)
-DIAGNOSTIC_HOSTS="www.youtube.com redirector.googlevideo.com i.ytimg.com yt3.ggpht.com discord.com gateway.discord.gg cdn.discordapp.com rutracker.org x.com instagram.com vk.com"
+# Full Diagnostic suite (domains across YouTube, Discord, RKN blocks & connection control)
+DIAGNOSTIC_HOSTS="www.youtube.com m.youtube.com youtubei.googleapis.com i.ytimg.com yt3.ggpht.com discord.com gateway.discord.gg cdn.discordapp.com media.discordapp.net rutracker.org x.com instagram.com vk.com"
 
 # Chrome-like User-Agent for realistic probes
 BROWSER_UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"

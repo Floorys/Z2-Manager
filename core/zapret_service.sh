@@ -71,9 +71,10 @@ zapret_get_installed_version() {
     echo "${ver}" | sed 's/^v//'
 }
 
+# Starting the daemon must not touch autostart: one is "run now", the other is
+# "run on boot". Conflating them made any test/apply re-enable a service the
+# user had deliberately disabled.
 zapret_start() {
-    zapret_set_enabled 1
-
     if [ -f "${ZAPRET2_SYNC}" ]; then
         chmod +x "${ZAPRET2_SYNC}" 2>/dev/null
         "${ZAPRET2_SYNC}" >/dev/null 2>&1 || return 1
@@ -103,8 +104,6 @@ zapret_start() {
 }
 
 zapret_stop() {
-    zapret_set_enabled 0
-
     local init_script=""
     if [ -x "${ZAPRET2_INIT}" ]; then
         init_script="${ZAPRET2_INIT}"
@@ -272,12 +271,17 @@ zapret_write_enable_to_config() {
     return "${write_rc}"
 }
 
-# Synchronize enable/disable state across OpenWrt UCI and /opt/zapret2/config
+# Synchronize autostart state across OpenWrt UCI and /opt/zapret2/config.
+# The zapret2 init wrapper decides "enabled" by zapret2.config.run_on_boot, so
+# that key is written too: writing only NFQWS2_ENABLE left the service enabled
+# for the package's boot/hotplug hooks and the manager's own "disable" was
+# silently ignored.
 zapret_set_enabled() {
     local enable="${1:-1}"
     local rc=0
 
     if command -v uci >/dev/null 2>&1 && [ -f "${UCI_CONFIG}" ]; then
+        uci set "${UCI_SECTION}.run_on_boot=${enable}" || rc=1
         uci set "${UCI_SECTION}.NFQWS2_ENABLE=${enable}" || rc=1
         uci set "${UCI_SECTION}.enabled=${enable}" 2>/dev/null || true
         uci commit zapret2 2>/dev/null || rc=1
@@ -291,11 +295,14 @@ zapret_set_enabled() {
     return 0
 }
 
-# Check if zapret service is currently enabled in UCI, config, or init.d
+# Check if the service is allowed to start on boot. run_on_boot is authoritative:
+# NFQWS2_ENABLE may be left at 1 by the package while the user disabled boot
+# start, and the init.d symlink alone does not express the package's veto.
 zapret_is_enabled() {
     local uci_val=""
     if command -v uci >/dev/null 2>&1 && [ -f "${UCI_CONFIG}" ]; then
-        uci_val="$(uci -q get "${UCI_SECTION}.NFQWS2_ENABLE")"
+        uci_val="$(uci -q get "${UCI_SECTION}.run_on_boot")"
+        [ -z "${uci_val}" ] && uci_val="$(uci -q get "${UCI_SECTION}.NFQWS2_ENABLE")"
         [ -z "${uci_val}" ] && uci_val="$(uci -q get "${UCI_SECTION}.enabled")"
     fi
     if [ -n "${uci_val}" ]; then
@@ -752,8 +759,6 @@ zapret_set_opt_raw() {
 
     # Automatically ensure full ports are active so Discord and Web traffic are intercepted
     zapret_ensure_full_ports || return 1
-
-    zapret_set_enabled 1 || rc=1
 
     if command -v uci >/dev/null 2>&1 && [ -f "${UCI_CONFIG}" ]; then
         uci set "${UCI_SECTION}.NFQWS2_OPT=${new_opt}" || rc=1

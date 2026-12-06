@@ -31,23 +31,44 @@ catalog_has_video() {
 # Sum the two repeats, avoiding integer-average ties and false perfect results.
 catalog_measure() {
     local hosts="$1" first second video v_ok=0 v_kbps=0 use=0
+    local first_ok=0 video_pid="" video_file="${Z2M_TMP:-/tmp}/video.$$"
     catalog_has_video "${hosts}" && use=1
+
     first=$(probe_host_list "${hosts}")
-    sleep "${Z2M_PROBE_REPEAT_DELAY:-1}"
-    second=$(probe_host_list "${hosts}")
-    if [ "${use}" -eq 1 ]; then
-        video=$(probe_youtube_video)
+    first_ok=$(echo "${first}" | awk '{print $1 + 0}')
+
+    # A strategy that passed no host at all is dead: skip the second round and
+    # the video check instead of spending another timeout on a known zero.
+    if [ "${first_ok}" -gt 0 ]; then
+        # The stream check runs alongside the second host round, so its 2-6 s
+        # do not add to the candidate's total time.
+        if [ "${use}" -eq 1 ]; then
+            ( probe_youtube_video > "${video_file}" 2>/dev/null ) &
+            video_pid=$!
+        fi
+        sleep "${Z2M_PROBE_REPEAT_DELAY:-1}"
+        second=$(probe_host_list "${hosts}")
+    else
+        second="${first}"
+    fi
+
+    if [ -n "${video_pid}" ]; then
+        wait "${video_pid}" 2>/dev/null
+        video=$(cat "${video_file}" 2>/dev/null)
+        rm -f "${video_file}" 2>/dev/null
         v_ok=$(echo "${video}" | awk '{print $1 + 0}')
         v_kbps=$(echo "${video}" | awk '{print $3 + 0}')
     fi
+
     printf '%s\n%s\n' "${first}" "${second}" | awk -v vok="${v_ok}" -v vkb="${v_kbps}" -v use="${use}" '
         { ok += $1; total += $2; score += $3; maximum += $4 }
         END {
-            # One extra check on the same 5-point scale: a strategy that opens
-            # the page but cannot stream video must not look perfect.
+            # The stream is the goal, so it counts as two checks on the same
+            # 5-point scale: a strategy that opens only the page must not look
+            # perfect next to one that actually plays video.
             if (use == 1) {
-                total += 1; maximum += 5
-                if (vok == 1) { ok += 1; score += 5 }
+                total += 2; maximum += 10
+                if (vok == 1) { ok += 2; score += 10 }
             }
             print ok + 0, total + 0, score + 0, maximum + 0, vok + 0, vkb + 0
         }'

@@ -229,10 +229,10 @@ selector_scores_video_stream() (
     probe_youtube_video() { echo '1 262144 800'; }
     local out
     out=$(catalog_measure "www.youtube.com")
-    [ "$(echo "${out}" | awk '{print $1, $2, $3, $4}')" = "7 7 35 35" ] || return 1
+    [ "$(echo "${out}" | awk '{print $1, $2, $3, $4}')" = "8 8 40 40" ] || return 1
     probe_youtube_video() { echo '0 1024 8'; }
     out=$(catalog_measure "www.youtube.com")
-    [ "$(echo "${out}" | awk '{print $1, $2, $3, $4, $5}')" = "6 7 30 35 0" ]
+    [ "$(echo "${out}" | awk '{print $1, $2, $3, $4, $5}')" = "6 8 30 40 0" ]
 )
 check "catalog counts a playable stream as a full check and a throttled one as a failure" selector_scores_video_stream
 
@@ -727,11 +727,23 @@ service_enable_toggle() (
     zapret_set_enabled 0 || return 1
     ! zapret_is_enabled || return 1
     grep -q 'NFQWS2_ENABLE="0"' "${ZAPRET2_CONFIG}" || return 1
+    grep -q 'zapret2.config.run_on_boot=0' "${UCI_CONFIG}" || return 1
+    # run_on_boot is authoritative: a stale NFQWS2_ENABLE=1 must not look enabled
+    echo 'zapret2.config.NFQWS2_ENABLE=1' >> "${UCI_CONFIG}"
+    ! zapret_is_enabled || return 1
     zapret_set_enabled 1 || return 1
     zapret_is_enabled || return 1
+    grep -q 'zapret2.config.run_on_boot=1' "${UCI_CONFIG}" || return 1
     grep -q 'NFQWS2_ENABLE="1"' "${ZAPRET2_CONFIG}"
 )
-check "zapret_set_enabled updates UCI, config and is reflected in zapret_is_enabled" service_enable_toggle
+check "zapret_set_enabled writes run_on_boot and it beats a stale NFQWS2_ENABLE" service_enable_toggle
+
+service_run_is_not_enable() {
+    ! sed -n '/^zapret_start() {/,/^}/p' "${ROOT}/core/zapret_service.sh" | grep -q 'zapret_set_enabled'
+    ! sed -n '/^zapret_stop() {/,/^}/p' "${ROOT}/core/zapret_service.sh" | grep -q 'zapret_set_enabled'
+    ! sed -n '/^zapret_set_opt_raw() {/,/^}/p' "${ROOT}/core/zapret_service.sh" | grep -q 'zapret_set_enabled'
+}
+check "start, stop and strategy apply never flip the autostart flag" service_run_is_not_enable
 
 test_current_strategy_renders_ok() (
     fixture
