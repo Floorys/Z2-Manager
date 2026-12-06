@@ -120,6 +120,14 @@ z2m_bootstrap() {
         fi
     fi
 
+    # A run whose recovery failed keeps its snapshot dir for manual restore.
+    # Dozens of them only fill /tmp; keep the newest one and drop the rest.
+    if [ -d "${Z2M_TMP}" ] && [ ! -d "${Z2M_TMP}/operation.lock" ]; then
+        ls -dt "${Z2M_TMP}"/operation.* 2>/dev/null | tail -n +2 | while IFS= read -r stale_dir; do
+            rm -rf "${stale_dir}" 2>/dev/null
+        done
+    fi
+
     # An interrupted package update can leave /opt/zapret2/config missing; the
     # init script then refuses to start with "Wrong main config". Recover it.
     if [ -d "${ZAPRET2_DIR}" ] && [ ! -f "${ZAPRET2_CONFIG}" ]; then

@@ -768,6 +768,16 @@ config_restore_never_deletes() (
 )
 check "rollback never leaves the service without a flat config" config_restore_never_deletes
 
+log_hint_printed_once() (
+    fixture
+    logread() { echo "nfqws2: unknown option --lua-desync"; }
+    Z2M_LOG_HINT_SHOWN=0
+    zapret_log_hint 2>"${CASE_DIR}/hint1"
+    zapret_log_hint 2>"${CASE_DIR}/hint2"
+    [ -s "${CASE_DIR}/hint1" ] && [ ! -s "${CASE_DIR}/hint2" ]
+)
+check "service log hint is printed once per run, not per strategy" log_hint_printed_once
+
 test_current_strategy_renders_ok() (
     fixture
     DIAGNOSTIC_HOSTS="test.host"

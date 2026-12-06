@@ -114,7 +114,7 @@ catalog_autoselect() {
     tui_print_result_table_header
 
     local best_idx=0 best_score=-1 best_fail=999 best_ok=0 best_total=0 i=1
-    local name opt ok total score maximum fail
+    local name opt ok total score maximum fail apply_failed=0
     local res_file="${Z2M_TMP}/results.$$"
     : > "${res_file}" 2>/dev/null
 
@@ -125,6 +125,7 @@ catalog_autoselect() {
         if [ -z "${opt}" ] || ! zapret_set_opt "${opt}"; then
             printf "\r\033[K"
             tui_warn "${name}: не удалось применить; предыдущая конфигурация восстановлена."
+            apply_failed=$((apply_failed + 1))
             i=$((i + 1))
             continue
         fi
@@ -151,6 +152,9 @@ catalog_autoselect() {
         fi
         i=$((i + 1))
     done
+    if [ "${apply_failed}" -gt 0 ]; then
+        tui_warn "${apply_failed} стратегий не применились (nfqws2 не запустился). Причина: logread | grep nfqws"
+    fi
     if [ "${best_score}" -le 0 ]; then
         rm -f "${res_file}" 2>/dev/null
         tui_error "Ни одна стратегия не прошла проверки. Возвращаем исходную конфигурацию."

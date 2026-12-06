@@ -388,12 +388,15 @@ zapret_backup_config() {
 
 # Last service/daemon log lines. A failed start is almost always explained
 # here ("unsupported argument", "file not found", OOM kill), so print them
-# instead of leaving the user with a bare "rollback incomplete".
+# instead of leaving the user with a bare "rollback incomplete". Only the first
+# failure of a run is printed: a 17-strategy sweep must not become a log dump.
 zapret_log_hint() {
+    [ "${Z2M_LOG_HINT_SHOWN:-0}" = 1 ] && return 0
     command -v logread >/dev/null 2>&1 || return 0
     local lines
     lines=$(logread 2>/dev/null | grep -iE 'nfqws|zapret' | tail -n 6)
     [ -n "${lines}" ] || return 0
+    Z2M_LOG_HINT_SHOWN=1
     printf '%s\n' "${lines}" >&2
 }
 
