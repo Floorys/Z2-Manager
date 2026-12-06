@@ -504,9 +504,13 @@ z2m_run_guarded() {
             rm -r "${runtime}/operation.lock" 2>/dev/null
         elif z2m_lock_holder_alive "${runtime}/operation.lock"; then
             if [ -t 0 ] && [ "${Z2M_NONINTERACTIVE:-0}" != "1" ]; then
+                local holder_cmd=""
+                [ -r "/proc/${lock_pid}/cmdline" ] && \
+                    holder_cmd=$(tr '\0' ' ' < "/proc/${lock_pid}/cmdline" 2>/dev/null)
                 printf 'Обнаружена активная блокировка: %s/operation.lock (PID %s)\n' "${runtime}" "${lock_pid}" >&2
+                [ -z "${holder_cmd}" ] || printf 'Держит: %s\n' "${holder_cmd}" >&2
                 local ans
-                ans=$(tui_prompt "Снять блокировку принудительно и продолжить? [y/N]" "N")
+                ans=$(tui_prompt "Снять блокировку принудительно? Старый процесс продолжит работу [y/N]" "N")
                 case "${ans}" in
                     y|Y|yes|YES)
                         rm -r "${runtime}/operation.lock" 2>/dev/null
