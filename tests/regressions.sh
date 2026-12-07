@@ -736,6 +736,46 @@ autoselect_mixes_youtube() (
 )
 check "autoselect splices the best YouTube pair into a general candidate" autoselect_mixes_youtube
 
+# ---------------------------------------------------------------------------
+# VPN (WireGuard) anti-DPI preset
+# ---------------------------------------------------------------------------
+
+vpn_port_ranges() (
+    vpn_port_covered 443 "443,50000-65535" || return 1
+    # 51820 is inside the stock 50000-65535 range, so it is already intercepted
+    vpn_port_covered 51820 "443,50000-65535" || return 1
+    vpn_port_covered 41000 "443,50000-65535" && return 1
+    vpn_port_covered 19300 "19294-19344" || return 1
+    vpn_port_covered 31000 "19294-19344,50000-65535" && return 1
+    ! vpn_port_covered 65536 "0-65535"
+)
+check "VPN preset checks whether the WireGuard port is intercepted" vpn_port_ranges
+
+vpn_profile_add_remove() (
+    local opt with without
+    opt="--filter-tcp=80 --lua-desync=drop --new --filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=multisplit:pos=1"
+    with=$(vpn_wg_add_profile "${opt}") || return 1
+    echo "${with}" | grep -q -- '--filter-l7=wireguard' || return 1
+    echo "${with}" | grep -q -- 'wireguard_initiation' || return 1
+    [ "$(vpn_wg_add_profile "${with}")" = "${with}" ] || return 1
+    without=$(vpn_wg_remove_profile "${with}")
+    [ "${without}" = "${opt}" ]
+)
+check "VPN preset adds and removes the WireGuard profile idempotently" vpn_profile_add_remove
+
+vpn_apply_enables_port() (
+    fixture
+    zapret_get_ports_tcp() { echo "80,443"; }
+    zapret_get_ports_udp() { echo "443"; }
+    zapret_set_ports() { printf '%s\n' "$2" > "${CASE_DIR}/ports"; }
+    zapret_set_opt() { printf 'NFQWS2_OPT="%s"\n' "$1" > "${ZAPRET2_CONFIG}"; }
+    zapret_get_opt() { echo "base-opt"; }
+    vpn_wg_apply 51820 >/dev/null 2>&1 || return 1
+    grep -q '51820' "${CASE_DIR}/ports" || return 1
+    grep -q 'filter-l7=wireguard' "${ZAPRET2_CONFIG}"
+)
+check "VPN preset adds the WireGuard port to the intercepted UDP list" vpn_apply_enables_port
+
 service_enable_toggle() (
     fixture
     UCI_CONFIG="${CASE_DIR}/uci_cfg"

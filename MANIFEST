@@ -32,6 +32,7 @@ modules/generator.sh
 modules/hostlists.sh
 modules/ports.sh
 modules/updater.sh
+modules/vpn_fix.sh
 NOTICE
 README.md
 strategies/candidates.sh

@@ -80,6 +80,7 @@ export BLOCK_PAGE
 . "${ROOT}/modules/updater.sh"
 . "${ROOT}/modules/blockcheck.sh"
 . "${ROOT}/modules/custom_strategy.sh"
+. "${ROOT}/modules/vpn_fix.sh"
 
 Z2M_TMP="${TMP_ROOT}/runtime"
 export Z2M_TMP
