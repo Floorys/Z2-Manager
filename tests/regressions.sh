@@ -813,6 +813,29 @@ service_run_is_not_enable() {
 }
 check "start, stop and strategy apply never flip the autostart flag" service_run_is_not_enable
 
+service_daemon_flag_is_separate() (
+    fixture
+    UCI_CONFIG="${CASE_DIR}/uci_cfg"
+    : > "${UCI_CONFIG}"
+    uci() {
+        case "$1" in
+            set)
+                local key="${2%%=*}" val="${2#*=}"
+                echo "${key}=${val}" >> "${UCI_CONFIG}"
+                ;;
+            -q)
+                grep -E "^${3}=" "${UCI_CONFIG}" 2>/dev/null | tail -n1 | cut -d'=' -f2-
+                ;;
+            commit) ;;
+        esac
+    }
+    zapret_set_daemon_enabled 0 || return 1
+    grep -q 'NFQWS2_ENABLE=0' "${UCI_CONFIG}" || return 1
+    ! grep -q 'run_on_boot=' "${UCI_CONFIG}" || return 1
+    grep -q 'NFQWS2_ENABLE="0"' "${ZAPRET2_CONFIG}"
+)
+check "start/stop toggle the daemon without touching autostart" service_daemon_flag_is_separate
+
 config_recreated_from_default() (
     fixture
     ZAPRET2_CONFIG_DEF="${CASE_DIR}/config.default"

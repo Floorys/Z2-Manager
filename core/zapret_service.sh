@@ -80,9 +80,11 @@ zapret_get_installed_version() {
 }
 
 # Starting the daemon must not touch autostart: one is "run now", the other is
-# "run on boot". Conflating them made any test/apply re-enable a service the
-# user had deliberately disabled.
+# "run on boot". NFQWS2_ENABLE is the package's "daemon allowed" gate, so it is
+# set here; run_on_boot stays untouched.
 zapret_start() {
+    zapret_set_daemon_enabled 1
+
     if [ -f "${ZAPRET2_SYNC}" ]; then
         chmod +x "${ZAPRET2_SYNC}" 2>/dev/null
         "${ZAPRET2_SYNC}" >/dev/null 2>&1 || return 1
@@ -112,6 +114,10 @@ zapret_start() {
 }
 
 zapret_stop() {
+    # Forbid the daemon so a concurrent init restart cannot bring it back.
+    # Autostart (run_on_boot) is controlled separately.
+    zapret_set_daemon_enabled 0
+
     local init_script=""
     if [ -x "${ZAPRET2_INIT}" ]; then
         init_script="${ZAPRET2_INIT}"
@@ -277,6 +283,24 @@ zapret_write_enable_to_config() {
     local write_rc=$?
     rm -f "${tmp_cfg}" 2>/dev/null
     return "${write_rc}"
+}
+
+# The package gates the daemon itself with NFQWS2_ENABLE (standard_mode_nfqws
+# refuses to start when it is 0), while autostart on boot is gated by
+# run_on_boot. Keep them separate: a one-off start or a strategy apply must be
+# able to run the daemon without turning autostart back on.
+zapret_set_daemon_enabled() {
+    local enable="${1:-1}"
+    local rc=0
+    if command -v uci >/dev/null 2>&1 && [ -f "${UCI_CONFIG}" ]; then
+        uci set "${UCI_SECTION}.NFQWS2_ENABLE=${enable}" || rc=1
+        uci commit zapret2 2>/dev/null || rc=1
+    fi
+    if [ -f "${ZAPRET2_CONFIG}" ]; then
+        zapret_write_enable_to_config "${enable}" || rc=1
+    fi
+    [ "${rc}" -eq 0 ] || return 1
+    return 0
 }
 
 # Synchronize autostart state across OpenWrt UCI and /opt/zapret2/config.
@@ -814,6 +838,10 @@ zapret_set_opt_raw() {
     # Without the flat config nothing can start: fail here instead of writing a
     # half-config and letting the init script report "Wrong main config".
     zapret_ensure_config || return 1
+
+    # The daemon may have been disabled by "stop": allow it again for this
+    # apply without touching autostart on boot.
+    zapret_set_daemon_enabled 1 || rc=1
 
     # Automatically ensure full ports are active so Discord and Web traffic are intercepted
     zapret_ensure_full_ports || return 1
