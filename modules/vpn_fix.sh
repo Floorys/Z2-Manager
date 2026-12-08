@@ -278,10 +278,12 @@ vpn_wg_disable() {
 
 vpn_wg_prompt_spec() {
     local spec
-    tui_info "Порт можно не знать:"
-    printf "  common — частые порты Proton/VPN: %s (по умолчанию)\n" "${VPN_WG_COMMON_PORTS}"
-    printf "  auto   — все UDP, WireGuard ловится по сигнатуре (тяжелее для CPU)\n"
-    printf "  число  — конкретный порт\n"
+    # stdout is captured by $(vpn_wg_prompt_spec); only the chosen spec may go
+    # there. Hints must go to stderr or they become part of the value.
+    tui_info "Порт можно не знать:" >&2
+    printf "  common — частые порты Proton/VPN: %s (по умолчанию)\n" "${VPN_WG_COMMON_PORTS}" >&2
+    printf "  auto   — все UDP, WireGuard ловится по сигнатуре (тяжелее для CPU)\n" >&2
+    printf "  число  — конкретный порт\n" >&2
     spec=$(tui_prompt "Порт WireGuard/UDP (common/auto/число)" "common")
     case "${spec}" in
         ''|common|auto)

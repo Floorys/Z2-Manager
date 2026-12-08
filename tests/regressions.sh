@@ -789,6 +789,14 @@ vpn_port_specs() (
 )
 check "VPN port specs support auto, common and a single port" vpn_port_specs
 
+vpn_prompt_spec_stdout() (
+    Z2M_NONINTERACTIVE=1
+    local spec
+    spec=$(vpn_wg_prompt_spec 2>/dev/null)
+    [ "${spec}" = "common" ]
+)
+check "VPN prompt returns only the chosen port spec on stdout" vpn_prompt_spec_stdout
+
 vpn_auto_mode_restores_ports() (
     fixture
     zapret_get_ports_tcp() { echo "80,443"; }
