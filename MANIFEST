@@ -16,6 +16,7 @@ fake/tls_clienthello_sberbank_ru.bin
 fake/tls_clienthello_vk_com.bin
 fake/tls_clienthello_www_google_com.bin
 fake/tls_clienthello_www_onetrust_com.bin
+fake/wireguard_initiation.bin
 install.sh
 LICENSE
 lists/zapret-hosts-discord.txt

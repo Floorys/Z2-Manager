@@ -23,6 +23,13 @@ the VK/Sberbank/Gosuslugi files were identical copies with `max.ru` SNI.
 `tests/check-blobs.cjs` checks the lengths, SNI labels and distinct hashes.
 Its optional `--repair` mode can reapply the documented SNI corrections offline.
 
+## WireGuard
+
+`wireguard_initiation.bin` is the upstream zapret2 capture of a 148-byte
+WireGuard handshake initiation (type 1, reserved zero). It is used as the fake
+payload for the VPN preset. A zero blob is *not* a valid handshake: signature
+based DPI sees a short unknown UDP packet and ignores it.
+
 ## QUIC
 
 `quic_initial_generic.bin` is the unchanged, common QUIC Initial previously

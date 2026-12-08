@@ -85,6 +85,11 @@ for (const [name, host] of Object.entries(expected)) {
   hashes.add(hash);
   console.log(`ok - ${name}: ${host}`);
 }
+const wireguard = fs.readFileSync(path.join(dir, 'wireguard_initiation.bin'));
+assert.equal(wireguard.length, 148, 'WireGuard handshake initiation is 148 bytes');
+assert.deepEqual([...wireguard.subarray(0, 4)], [1, 0, 0, 0], 'WireGuard type 1, reserved zero');
+console.log('ok - WireGuard handshake initiation blob');
+
 const quicFiles = fs.readdirSync(dir).filter(f => f.startsWith('quic_initial_'));
 assert.deepEqual(quicFiles, ['quic_initial_generic.bin'], 'one honestly labeled generic QUIC capture');
 const quic = fs.readFileSync(path.join(dir, quicFiles[0]));

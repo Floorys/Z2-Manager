@@ -754,14 +754,26 @@ check "VPN preset checks whether the WireGuard port is intercepted" vpn_port_ran
 vpn_profile_add_remove() (
     local opt with without
     opt="--filter-tcp=80 --lua-desync=drop --new --filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=multisplit:pos=1"
-    with=$(vpn_wg_add_profile "${opt}") || return 1
+    with=$(vpn_wg_add_profile "${opt}" 51820 real) || return 1
+    echo "${with}" | grep -q -- '--blob=wireguard_init:@' || return 1
+    echo "${with}" | grep -q -- '--filter-udp=51820' || return 1
     echo "${with}" | grep -q -- '--filter-l7=wireguard' || return 1
     echo "${with}" | grep -q -- 'wireguard_initiation' || return 1
-    [ "$(vpn_wg_add_profile "${with}")" = "${with}" ] || return 1
+    echo "${with}" | grep -q -- 'repeats=11' || return 1
+    [ "$(vpn_wg_add_profile "${with}" 51820 real)" = "${with}" ] || return 1
     without=$(vpn_wg_remove_profile "${with}")
     [ "${without}" = "${opt}" ]
 )
-check "VPN preset adds and removes the WireGuard profile idempotently" vpn_profile_add_remove
+check "VPN preset adds and removes the real WireGuard profile idempotently" vpn_profile_add_remove
+
+vpn_zero_profile() (
+    local profile
+    profile=$(vpn_wg_profile 51820 zero) || return 1
+    echo "${profile}" | grep -q -- 'wireguard_initiation,wireguard_cookie' || return 1
+    echo "${profile}" | grep -q -- 'repeats=2' || return 1
+    echo "${profile}" | grep -q -- '--filter-udp=51820'
+)
+check "VPN zero preset keeps the upstream readme shape" vpn_zero_profile
 
 vpn_apply_enables_port() (
     fixture
@@ -772,9 +784,11 @@ vpn_apply_enables_port() (
     zapret_get_opt() { echo "base-opt"; }
     vpn_wg_apply 51820 >/dev/null 2>&1 || return 1
     grep -q '51820' "${CASE_DIR}/ports" || return 1
-    grep -q 'filter-l7=wireguard' "${ZAPRET2_CONFIG}"
+    grep -q 'filter-l7=wireguard' "${ZAPRET2_CONFIG}" || return 1
+    grep -q 'wireguard_initiation.bin' "${ZAPRET2_CONFIG}" || return 1
+    grep -q 'repeats=11' "${ZAPRET2_CONFIG}"
 )
-check "VPN preset adds the WireGuard port to the intercepted UDP list" vpn_apply_enables_port
+check "VPN preset adds the real blob and the WireGuard port to the intercepted UDP list" vpn_apply_enables_port
 
 service_enable_toggle() (
     fixture

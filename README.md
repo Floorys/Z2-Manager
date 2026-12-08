@@ -177,19 +177,38 @@ BlockCheck2 — штатный тест из пакета zapret2 (`/opt/zapret2
 
 ---
 
-## 🛡️ VPN: обход блокировки WireGuard (меню 13 / `z2m --vpn`)
+## 🛡️ VPN: обход блокировки WireGuard (экспериментально, меню 13 / `z2m --vpn`)
 
-Это **не VPN и не замена VPN**. Это попытка обмануть DPI, который узнаёт WireGuard по первому пакету handshake. Менеджер добавляет к текущей стратегии профиль из upstream-примера zapret2:
+> **Статус: экспериментально.** Функция проверяется в соло-тестах и не
+> валидировалась на большом парке провайдеров/роутеров.
+
+Это **не VPN и не замена VPN**. Это попытка обмануть DPI, который узнаёт WireGuard по первому пакету handshake. Менеджер добавляет к текущей стратегии отдельный профиль и умеет два варианта.
+
+**1. Реальный handshake-фейк (рекомендуется).** Использует 148-байтный
+`wireguard_initiation.bin` из upstream zapret2, `repeats=11` и отсечение после
+первых двух пакетов — это форма рабочего рецепта из обсуждений по zapret:
 
 ```
---filter-l7=wireguard --payload=wireguard_initiation,wireguard_cookie
---lua-desync=fake:blob=0x00000000000000000000000000000000:repeats=2
+--blob=wireguard_init:@/opt/zapret2/files/fake/wireguard_initiation.bin
+--filter-udp=51820 --filter-l7=wireguard --payload=wireguard_initiation
+--out-range=-n2 --lua-desync=fake:blob=wireguard_init:repeats=11
+```
+
+**2. Нулевой фейк (пример из readme zapret2).** Оставлен для DPI, которому
+достаточно пометить поток, но 16 нулевых байт не похожи на handshake, поэтому
+против сигнатурной блокировки он обычно слабее:
+
+```
+--filter-udp=51820 --filter-l7=wireguard
+--payload=wireguard_initiation,wireguard_cookie
+--out-range=-n2 --lua-desync=fake:blob=0x00000000000000000000000000000000:repeats=2
 ```
 
 Что делает пресет:
 
 - добавляет порт WireGuard (по умолчанию `51820/udp`) в перехватываемые `NFQWS2_PORTS_UDP` — иначе `nfqws2` просто не увидит handshake;
 - включает/выключает профиль одной кнопкой, идемпотентно (повторное включение не плодит копии);
+- при выключении убирает и профиль, и `--blob=wireguard_init`, чтобы конфиг не ссылался на удалённый файл;
 - работает внутри транзакции: ошибка применения или Ctrl+C возвращают прежнюю стратегию и порты.
 
 Чего он **не** делает:

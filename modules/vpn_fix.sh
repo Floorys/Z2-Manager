@@ -1,11 +1,17 @@
 #!/bin/sh
 # shellcheck disable=SC3043,SC2034
 # ==============================================================================
-# Zapret2-Manager: VPN anti-DPI preset (WireGuard)
+# Zapret2-Manager: VPN anti-DPI presets (WireGuard)
+# EXPERIMENTAL: solo-tested, not validated across ISPs or router models.
 # zapret cannot hide the VPN server's IP and cannot make a banned tunnel work.
-# It can only confuse a DPI that recognises WireGuard by its handshake packet:
-# nfqws2 knows the "wireguard" payload type, so a fake datagram is sent before
-# the real initiation. This is exactly what the upstream example does.
+# It can only confuse a DPI that recognises WireGuard by its handshake packet.
+#
+# The upstream zapret2 readme sends a 16-byte zero blob. A signature-based DPI
+# checks the 148-byte handshake initiation (type 1, reserved 0), so a short zero
+# datagram does not look like WireGuard at all. The "real" preset uses the
+# upstream capture files/fake/wireguard_initiation.bin and the repeats/cutoff
+# from the working community recipe. The "zero" preset keeps the readme example
+# for DPI boxes that only need the flow to be marked early.
 # ==============================================================================
 
 [ -z "${Z2M_DIR:-}" ] && Z2M_DIR="$(cd "$(dirname "$0")/.." >/dev/null 2>&1 && pwd)"
@@ -13,16 +19,37 @@
 [ -f "${Z2M_DIR}/core/tui.sh" ] && . "${Z2M_DIR}/core/tui.sh"
 [ -f "${Z2M_DIR}/core/zapret_service.sh" ] && . "${Z2M_DIR}/core/zapret_service.sh"
 
-# Upstream zapret2 recipe: zero-blob fake before the WireGuard handshake.
-VPN_WG_PROFILE="--filter-l7=wireguard --payload=wireguard_initiation,wireguard_cookie --lua-desync=fake:blob=0x00000000000000000000000000000000:repeats=2"
+VPN_WG_BLOB_ALIAS="wireguard_init"
+VPN_WG_ZERO_BLOB="0x00000000000000000000000000000000"
 VPN_WG_DEFAULT_PORT="${VPN_WG_DEFAULT_PORT:-51820}"
+VPN_WG_DEFAULT_MODE="${VPN_WG_DEFAULT_MODE:-real}"
 
-# Is the WireGuard profile already part of the current strategy?
-vpn_wg_present() {
-    case "$(zapret_get_opt)" in
-        *"--filter-l7=wireguard"*) return 0 ;;
-    esac
+# Installed copy first, repository copy for tests and raw updates.
+vpn_wg_blob_path() {
+    local f
+    for f in "${ZAPRET2_FAKE_DIR}/wireguard_initiation.bin" \
+             "${Z2M_DIR}/fake/wireguard_initiation.bin"; do
+        if [ -f "${f}" ]; then
+            printf '%s\n' "${f}"
+            return 0
+        fi
+    done
     return 1
+}
+
+vpn_wg_blob_arg() {
+    local f
+    f=$(vpn_wg_blob_path) || return 1
+    printf '%s' "--blob=${VPN_WG_BLOB_ALIAS}:@${f}"
+}
+
+# Which preset is currently active: real, zero or off.
+vpn_wg_mode() {
+    case "$(zapret_get_opt)" in
+        *"--blob=${VPN_WG_BLOB_ALIAS}:@"*) printf '%s\n' "real" ;;
+        *"--filter-l7=wireguard"*) printf '%s\n' "zero" ;;
+        *) printf '%s\n' "off" ;;
+    esac
 }
 
 # Is <port> covered by a comma-separated port/range list?
@@ -45,19 +72,54 @@ vpn_port_covered() {
     return 1
 }
 
-# Append the WireGuard profile to an NFQWS2_OPT line (idempotent).
+vpn_wg_profile() {
+    local port="$1" mode="${2:-${VPN_WG_DEFAULT_MODE}}"
+    case "${mode}" in
+        real)
+            printf '%s' "--filter-udp=${port} --filter-l7=wireguard --payload=wireguard_initiation --out-range=-n2 --lua-desync=fake:blob=${VPN_WG_BLOB_ALIAS}:repeats=11"
+            ;;
+        zero)
+            printf '%s' "--filter-udp=${port} --filter-l7=wireguard --payload=wireguard_initiation,wireguard_cookie --out-range=-n2 --lua-desync=fake:blob=${VPN_WG_ZERO_BLOB}:repeats=2"
+            ;;
+        *)
+            return 2
+            ;;
+    esac
+}
+
+# Append a WireGuard profile to an NFQWS2_OPT line (idempotent).
 vpn_wg_add_profile() {
-    local opt="$1"
+    local opt="$1" port="${2:-${VPN_WG_DEFAULT_PORT}}" mode="${3:-${VPN_WG_DEFAULT_MODE}}" profile blob
+    profile=$(vpn_wg_profile "${port}" "${mode}") || return 2
+    if [ "${mode}" = "real" ]; then
+        blob=$(vpn_wg_blob_arg) || return 1
+        case " ${opt} " in
+            *" --blob=${VPN_WG_BLOB_ALIAS}:@"*) ;;
+            *) opt="${blob}${opt:+ ${opt}}" ;;
+        esac
+    fi
     case " ${opt} " in
         *" --filter-l7=wireguard "*) printf '%s\n' "${opt}" ;;
-        *) printf '%s --new %s\n' "${opt}" "${VPN_WG_PROFILE}" ;;
+        *)
+            if [ -n "${opt}" ]; then
+                printf '%s --new %s\n' "${opt}" "${profile}"
+            else
+                printf '%s\n' "${profile}"
+            fi
+            ;;
     esac
+}
+
+# Drop the blob definition so disabling the preset cannot leave nfqws2 pointing
+# at a file that a later package update may remove.
+vpn_wg_strip_blob() {
+    printf '%s\n' "$1" | sed 's/--blob=wireguard_init:@[^ ]*//g' | tr -s ' ' | sed 's/^ //; s/ $//'
 }
 
 # Remove every profile that carries the WireGuard filter.
 vpn_wg_remove_profile() {
-    local opt="$1"
-    Z2M_OPT="${opt}" LC_ALL=C awk 'BEGIN {
+    local opt="$1" without
+    without=$(Z2M_OPT="${opt}" LC_ALL=C awk 'BEGIN {
         rest = ENVIRON["Z2M_OPT"]
         n = 0
         while (length(rest) > 0) {
@@ -71,7 +133,8 @@ vpn_wg_remove_profile() {
         for (i = 2; i <= n; i++) out = out " --new " segs[i]
         print out
         exit
-    }'
+    }')
+    vpn_wg_strip_blob "${without}"
 }
 
 vpn_wg_enable_port() {
@@ -84,18 +147,39 @@ vpn_wg_enable_port() {
 }
 
 vpn_wg_apply() {
-    local port="${1:-${VPN_WG_DEFAULT_PORT}}" opt new_opt
+    local port="${1:-${VPN_WG_DEFAULT_PORT}}" mode="${2:-${VPN_WG_DEFAULT_MODE}}" opt new_opt
+    case "${port}" in
+        ''|*[!0-9]*) tui_error "Некорректный порт: ${port}"; return 2 ;;
+    esac
+    if [ "${port}" -lt 1 ] || [ "${port}" -gt 65535 ]; then
+        tui_error "Порт вне диапазона 1-65535."
+        return 2
+    fi
+    case "${mode}" in
+        real|zero) ;;
+        *) tui_error "Неизвестный режим VPN-пресета: ${mode}"; return 2 ;;
+    esac
+
+    if [ "${mode}" = "real" ] && ! vpn_wg_blob_path >/dev/null; then
+        tui_warn "Реальный WireGuard-блоб не найден — использую нулевой фейк."
+        mode="zero"
+    fi
+
     tui_info "Добавляю порт ${port}/udp в перехват..."
     if ! vpn_wg_enable_port "${port}"; then
         tui_error "Не удалось добавить порт ${port}/udp в перехватываемые."
         return 1
     fi
     opt=$(zapret_get_opt)
-    new_opt=$(vpn_wg_add_profile "${opt}")
-    tui_info "Применяю WireGuard-профиль..."
+    opt=$(vpn_wg_remove_profile "${opt}")
+    new_opt=$(vpn_wg_add_profile "${opt}" "${port}" "${mode}") || {
+        tui_error "Не удалось собрать профиль."
+        return 1
+    }
+    tui_info "Применяю WireGuard-профиль (${mode})..."
     zapret_set_opt "${new_opt}" || return 1
     z2m_transaction_commit
-    tui_success "WireGuard-профиль добавлен (порт ${port}/udp)."
+    tui_success "WireGuard-профиль добавлен (порт ${port}/udp, режим ${mode})."
     return 0
 }
 
@@ -117,27 +201,43 @@ vpn_wg_disable() {
     return 0
 }
 
+vpn_wg_prompt_port() {
+    local port
+    port=$(tui_prompt "Порт WireGuard/UDP" "${VPN_WG_DEFAULT_PORT}")
+    case "${port}" in
+        ''|*[!0-9]*) tui_error "Некорректный порт: ${port}"; tui_pause; return 1 ;;
+    esac
+    if [ "${port}" -lt 1 ] || [ "${port}" -gt 65535 ]; then
+        tui_error "Порт вне диапазона 1-65535."
+        tui_pause
+        return 1
+    fi
+    printf '%s\n' "${port}"
+}
+
 run_vpn_menu() {
     tui_banner
     tui_header "VPN: обход блокировки WireGuard (экспериментально)"
 
-    tui_info "Что это: перед первым пакетом WireGuard (handshake) отправляется"
-    tui_info "фейковый датаграм, чтобы DPI не опознал туннель по сигнатуре."
+    tui_info "Что это: перед настоящим handshake отправляется фейковый, чтобы DPI"
+    tui_info "не опознал туннель по сигнатуре WireGuard."
     tui_info "Настройки VPN/сервера не меняются, сам VPN не поднимается."
     echo ""
     tui_warn "Не поможет, если провайдер блокирует IP сервера или весь протокол."
     tui_info "OpenVPN поверх TCP 443 обычно уже покрыт обычной TLS-стратегией."
     echo ""
 
-    if vpn_wg_present; then
-        tui_success "Сейчас: WireGuard-профиль включён."
-    else
-        tui_info "Сейчас: WireGuard-профиль выключен."
-    fi
+    case "$(vpn_wg_mode)" in
+        real) tui_success "Сейчас: реальный handshake-фейк (рекомендуется)." ;;
+        zero) tui_info "Сейчас: нулевой фейк (пример из readme zapret2)." ;;
+        *) tui_info "Сейчас: WireGuard-профиль выключен." ;;
+    esac
     echo ""
-    printf "  1. Включить (добавить профиль и порт в перехват)\n"
-    printf "  2. Выключить (убрать профиль)\n"
-    printf "  3. Показать текущий NFQWS2_OPT\n"
+    printf "  1. Включить: реальный handshake-фейк (рекомендуется)\n"
+    printf "     %b148-байтный initiation, repeats=11, только первые 2 пакета%b\n" "${DGRAY}" "${NC}"
+    printf "  2. Включить: нулевой фейк (пример из readme zapret2)\n"
+    printf "  3. Выключить (убрать профиль и блоб)\n"
+    printf "  4. Показать текущий NFQWS2_OPT\n"
     printf "  0. Назад\n\n"
 
     local choice
@@ -145,23 +245,21 @@ run_vpn_menu() {
     case "${choice}" in
         1)
             local port
-            port=$(tui_prompt "Порт WireGuard/UDP" "${VPN_WG_DEFAULT_PORT}")
-            case "${port}" in
-                ''|*[!0-9]*) tui_error "Некорректный порт: ${port}"; tui_pause; return 1 ;;
-            esac
-            if [ "${port}" -lt 1 ] || [ "${port}" -gt 65535 ]; then
-                tui_error "Порт вне диапазона 1-65535."
-                tui_pause
-                return 1
-            fi
-            z2m_run_guarded vpn_wg_apply "${port}"
+            port=$(vpn_wg_prompt_port) || return 1
+            z2m_run_guarded vpn_wg_apply "${port}" real
             tui_pause
             ;;
         2)
-            z2m_run_guarded vpn_wg_disable
+            local port
+            port=$(vpn_wg_prompt_port) || return 1
+            z2m_run_guarded vpn_wg_apply "${port}" zero
             tui_pause
             ;;
         3)
+            z2m_run_guarded vpn_wg_disable
+            tui_pause
+            ;;
+        4)
             echo ""
             zapret_get_opt
             echo ""
