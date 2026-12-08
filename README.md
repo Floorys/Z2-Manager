@@ -190,7 +190,8 @@ BlockCheck2 — штатный тест из пакета zapret2 (`/opt/zapret2
 
 ```
 --blob=wireguard_init:@/opt/zapret2/files/fake/wireguard_initiation.bin
---filter-udp=51820 --filter-l7=wireguard --payload=wireguard_initiation
+# для common/числа здесь ещё будет --filter-udp=...
+--filter-l7=wireguard --payload=wireguard_initiation
 --out-range=-n2 --lua-desync=fake:blob=wireguard_init:repeats=11
 ```
 
@@ -199,22 +200,28 @@ BlockCheck2 — штатный тест из пакета zapret2 (`/opt/zapret2
 против сигнатурной блокировки он обычно слабее:
 
 ```
---filter-udp=51820 --filter-l7=wireguard
---payload=wireguard_initiation,wireguard_cookie
+--filter-l7=wireguard --payload=wireguard_initiation,wireguard_cookie
 --out-range=-n2 --lua-desync=fake:blob=0x00000000000000000000000000000000:repeats=2
 ```
 
+**Порт можно не знать.** При включении меню спрашивает одно из трёх:
+
+- `common` (по умолчанию) — добавляет в перехват `80,443,1194,5060,51820` и не сужает профиль по одному порту. У ProtonVPN стандартный WireGuard обычно `51820/udp`, но приложение может выбрать другой порт.
+- `auto` — ставит `NFQWS2_PORTS_UDP=1-65535` и ловит WireGuard по `--filter-l7=wireguard` на любом порту. Это не «магическое определение порта», а перехват всего UDP: надёжнее, но заметно тяжелее для CPU слабого роутера.
+- число — конкретный порт, если он известен из конфига/приложения.
+
 Что делает пресет:
 
-- добавляет порт WireGuard (по умолчанию `51820/udp`) в перехватываемые `NFQWS2_PORTS_UDP` — иначе `nfqws2` просто не увидит handshake;
+- добавляет нужные UDP-порты в `NFQWS2_PORTS_UDP` — иначе `nfqws2` просто не увидит handshake;
 - включает/выключает профиль одной кнопкой, идемпотентно (повторное включение не плодит копии);
-- при выключении убирает и профиль, и `--blob=wireguard_init`, чтобы конфиг не ссылался на удалённый файл;
+- при выключении убирает профиль и `--blob=wireguard_init`, а также возвращает прежний список UDP-портов, если его не меняли вручную;
 - работает внутри транзакции: ошибка применения или Ctrl+C возвращают прежнюю стратегию и порты.
 
 Чего он **не** делает:
 
 - не поднимает VPN и не меняет настройки сервера/клиента;
 - не помогает, если провайдер блокирует **IP сервера** или весь протокол — `zapret` не меняет маршрут и не шифрует туннель;
+- не ловит Proton Stealth: это WireGuard поверх TCP/TLS 443, а не UDP-протокол `wireguard`;
 - OpenVPN поверх TCP 443 обычно уже покрыт обычной TLS-стратегией (catch-all профиль), отдельный пресет ему не нужен;
 - для OpenVPN/UDP и IKEv2 в zapret2 нет payload-сигнатур, поэтому таргетировать их нечем.
 

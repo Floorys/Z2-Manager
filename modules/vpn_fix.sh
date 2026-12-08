@@ -12,6 +12,10 @@
 # upstream capture files/fake/wireguard_initiation.bin and the repeats/cutoff
 # from the working community recipe. The "zero" preset keeps the readme example
 # for DPI boxes that only need the flow to be marked early.
+#
+# The UDP port is often unknown: ProtonVPN uses 51820 in stock configs but the
+# app can pick another port. "common" covers frequent VPN ports, "auto" queues
+# all UDP and lets --filter-l7=wireguard pick the handshakes (CPU-heavy).
 # ==============================================================================
 
 [ -z "${Z2M_DIR:-}" ] && Z2M_DIR="$(cd "$(dirname "$0")/.." >/dev/null 2>&1 && pwd)"
@@ -21,7 +25,8 @@
 
 VPN_WG_BLOB_ALIAS="wireguard_init"
 VPN_WG_ZERO_BLOB="0x00000000000000000000000000000000"
-VPN_WG_DEFAULT_PORT="${VPN_WG_DEFAULT_PORT:-51820}"
+VPN_WG_COMMON_PORTS="80,443,1194,5060,51820"
+VPN_WG_DEFAULT_SPEC="${VPN_WG_DEFAULT_SPEC:-common}"
 VPN_WG_DEFAULT_MODE="${VPN_WG_DEFAULT_MODE:-real}"
 
 # Installed copy first, repository copy for tests and raw updates.
@@ -72,14 +77,44 @@ vpn_port_covered() {
     return 1
 }
 
+# Build the UDP intercept list for a spec: auto, common or a single port.
+vpn_wg_ports_for_spec() {
+    local spec="$1" udp="$2" p
+    case "${spec}" in
+        auto)
+            printf '%s\n' "1-65535"
+            ;;
+        common)
+            for p in 80 443 1194 5060 51820; do
+                vpn_port_covered "${p}" "${udp}" || udp="${udp:+${udp},}${p}"
+            done
+            printf '%s\n' "${udp}"
+            ;;
+        ''|*[!0-9]*)
+            return 2
+            ;;
+        *)
+            vpn_port_covered "${spec}" "${udp}" || udp="${udp:+${udp},}${spec}"
+            printf '%s\n' "${udp}"
+            ;;
+    esac
+}
+
 vpn_wg_profile() {
-    local port="$1" mode="${2:-${VPN_WG_DEFAULT_MODE}}"
+    local spec="$1" mode="${2:-${VPN_WG_DEFAULT_MODE}}" filter=""
+    case "${spec}" in
+        auto) ;;
+        common) filter="--filter-udp=${VPN_WG_COMMON_PORTS}" ;;
+        ''|*[!0-9]*) return 2 ;;
+        *) filter="--filter-udp=${spec}" ;;
+    esac
+    [ -n "${filter}" ] && filter="${filter} "
     case "${mode}" in
         real)
-            printf '%s' "--filter-udp=${port} --filter-l7=wireguard --payload=wireguard_initiation --out-range=-n2 --lua-desync=fake:blob=${VPN_WG_BLOB_ALIAS}:repeats=11"
+            printf '%s' "${filter}--filter-l7=wireguard --payload=wireguard_initiation --out-range=-n2 --lua-desync=fake:blob=${VPN_WG_BLOB_ALIAS}:repeats=11"
             ;;
         zero)
-            printf '%s' "--filter-udp=${port} --filter-l7=wireguard --payload=wireguard_initiation,wireguard_cookie --out-range=-n2 --lua-desync=fake:blob=${VPN_WG_ZERO_BLOB}:repeats=2"
+            printf '%s' "${filter}--filter-l7=wireguard --payload=wireguard_initiation,wireguard_cookie --out-range=-n2 --lua-desync=fake:blob=${VPN_WG_ZERO_BLOB}:repeats=2"
             ;;
         *)
             return 2
@@ -89,8 +124,8 @@ vpn_wg_profile() {
 
 # Append a WireGuard profile to an NFQWS2_OPT line (idempotent).
 vpn_wg_add_profile() {
-    local opt="$1" port="${2:-${VPN_WG_DEFAULT_PORT}}" mode="${3:-${VPN_WG_DEFAULT_MODE}}" profile blob
-    profile=$(vpn_wg_profile "${port}" "${mode}") || return 2
+    local opt="$1" spec="${2:-${VPN_WG_DEFAULT_SPEC}}" mode="${3:-${VPN_WG_DEFAULT_MODE}}" profile blob
+    profile=$(vpn_wg_profile "${spec}" "${mode}") || return 2
     if [ "${mode}" = "real" ]; then
         blob=$(vpn_wg_blob_arg) || return 1
         case " ${opt} " in
@@ -137,24 +172,53 @@ vpn_wg_remove_profile() {
     vpn_wg_strip_blob "${without}"
 }
 
-vpn_wg_enable_port() {
-    local port="$1" udp
-    udp=$(zapret_get_ports_udp)
-    if vpn_port_covered "${port}" "${udp}"; then
-        return 0
+# Remember the UDP list before the preset changes it, so disable can restore it.
+vpn_wg_ports_state_file() {
+    printf '%s\n' "${ZAPRET2_DIR}/.z2m-vpn-ports"
+}
+
+vpn_wg_ports_state_save() {
+    local f orig="$1" applied="$2" old
+    f=$(vpn_wg_ports_state_file)
+    if [ -f "${f}" ]; then
+        old=$(cat "${f}" 2>/dev/null)
+        [ -n "${old}" ] && orig="${old%%|*}"
     fi
-    zapret_set_ports "$(zapret_get_ports_tcp)" "${udp},${port}"
+    mkdir -p "${ZAPRET2_DIR}" 2>/dev/null
+    printf '%s|%s\n' "${orig}" "${applied}" > "${f}" 2>/dev/null
+}
+
+vpn_wg_ports_restore() {
+    local f cur state orig applied
+    f=$(vpn_wg_ports_state_file)
+    [ -f "${f}" ] || return 0
+    state=$(cat "${f}" 2>/dev/null)
+    orig="${state%%|*}"
+    applied="${state#*|}"
+    cur=$(zapret_get_ports_udp)
+    if [ -n "${orig}" ] && [ "${cur}" = "${applied}" ]; then
+        zapret_set_ports "$(zapret_get_ports_tcp)" "${orig}" || return 1
+        tui_info "Вернул UDP-порты: ${orig}"
+    elif [ -n "${orig}" ]; then
+        tui_info "UDP-порты менялись вручную — оставляю ${cur}."
+    fi
+    rm -f "${f}" 2>/dev/null
+    return 0
 }
 
 vpn_wg_apply() {
-    local port="${1:-${VPN_WG_DEFAULT_PORT}}" mode="${2:-${VPN_WG_DEFAULT_MODE}}" opt new_opt
-    case "${port}" in
-        ''|*[!0-9]*) tui_error "Некорректный порт: ${port}"; return 2 ;;
+    local spec="${1:-${VPN_WG_DEFAULT_SPEC}}" mode="${2:-${VPN_WG_DEFAULT_MODE}}" opt new_opt cur_udp new_udp
+    case "${spec}" in
+        auto|common) ;;
+        '') spec="${VPN_WG_DEFAULT_SPEC}" ;;
+        *[!0-9]*) tui_error "Некорректный порт: ${spec}"; return 2 ;;
+        *)
+            if [ "${spec}" -lt 1 ] || [ "${spec}" -gt 65535 ]; then
+                tui_error "Порт вне диапазона 1-65535."
+                return 2
+            fi
+            ;;
     esac
-    if [ "${port}" -lt 1 ] || [ "${port}" -gt 65535 ]; then
-        tui_error "Порт вне диапазона 1-65535."
-        return 2
-    fi
     case "${mode}" in
         real|zero) ;;
         *) tui_error "Неизвестный режим VPN-пресета: ${mode}"; return 2 ;;
@@ -165,21 +229,30 @@ vpn_wg_apply() {
         mode="zero"
     fi
 
-    tui_info "Добавляю порт ${port}/udp в перехват..."
-    if ! vpn_wg_enable_port "${port}"; then
-        tui_error "Не удалось добавить порт ${port}/udp в перехватываемые."
-        return 1
+    cur_udp=$(zapret_get_ports_udp)
+    new_udp=$(vpn_wg_ports_for_spec "${spec}" "${cur_udp}") || {
+        tui_error "Не удалось собрать список UDP-портов."
+        return 2
+    }
+    if [ "${new_udp}" != "${cur_udp}" ]; then
+        tui_info "Перехват UDP: ${new_udp}"
+        if ! zapret_set_ports "$(zapret_get_ports_tcp)" "${new_udp}"; then
+            tui_error "Не удалось применить UDP-порты."
+            return 1
+        fi
+        vpn_wg_ports_state_save "${cur_udp}" "${new_udp}" || tui_warn "Не удалось сохранить исходные UDP-порты."
     fi
+
     opt=$(zapret_get_opt)
     opt=$(vpn_wg_remove_profile "${opt}")
-    new_opt=$(vpn_wg_add_profile "${opt}" "${port}" "${mode}") || {
+    new_opt=$(vpn_wg_add_profile "${opt}" "${spec}" "${mode}") || {
         tui_error "Не удалось собрать профиль."
         return 1
     }
-    tui_info "Применяю WireGuard-профиль (${mode})..."
+    tui_info "Применяю WireGuard-профиль (${mode}, порт: ${spec})..."
     zapret_set_opt "${new_opt}" || return 1
     z2m_transaction_commit
-    tui_success "WireGuard-профиль добавлен (порт ${port}/udp, режим ${mode})."
+    tui_success "WireGuard-профиль добавлен (${mode}, порт: ${spec})."
     return 0
 }
 
@@ -189,30 +262,45 @@ vpn_wg_disable() {
     new_opt=$(vpn_wg_remove_profile "${opt}")
     if [ "${new_opt}" = "${opt}" ]; then
         tui_info "WireGuard-профиль не был включён."
-        return 0
     fi
     if [ -z "${new_opt}" ]; then
         tui_error "После удаления не осталось ни одной стратегии — отмена."
         return 1
     fi
+    vpn_wg_ports_restore || tui_warn "Не удалось вернуть исходные UDP-порты."
+    # Apply even when the profile was already absent: the restored UDP list must
+    # reach the service via a restart.
     zapret_set_opt "${new_opt}" || return 1
     z2m_transaction_commit
-    tui_success "WireGuard-профиль удалён. Порт в перехвате оставлен."
+    tui_success "WireGuard-профиль удалён."
     return 0
 }
 
-vpn_wg_prompt_port() {
-    local port
-    port=$(tui_prompt "Порт WireGuard/UDP" "${VPN_WG_DEFAULT_PORT}")
-    case "${port}" in
-        ''|*[!0-9]*) tui_error "Некорректный порт: ${port}"; tui_pause; return 1 ;;
+vpn_wg_prompt_spec() {
+    local spec
+    tui_info "Порт можно не знать:"
+    printf "  common — частые порты Proton/VPN: %s (по умолчанию)\n" "${VPN_WG_COMMON_PORTS}"
+    printf "  auto   — все UDP, WireGuard ловится по сигнатуре (тяжелее для CPU)\n"
+    printf "  число  — конкретный порт\n"
+    spec=$(tui_prompt "Порт WireGuard/UDP (common/auto/число)" "common")
+    case "${spec}" in
+        ''|common|auto)
+            [ -n "${spec}" ] || spec="common"
+            ;;
+        *[!0-9]*)
+            tui_error "Некорректный порт: ${spec}"
+            tui_pause
+            return 1
+            ;;
+        *)
+            if [ "${spec}" -lt 1 ] || [ "${spec}" -gt 65535 ]; then
+                tui_error "Порт вне диапазона 1-65535."
+                tui_pause
+                return 1
+            fi
+            ;;
     esac
-    if [ "${port}" -lt 1 ] || [ "${port}" -gt 65535 ]; then
-        tui_error "Порт вне диапазона 1-65535."
-        tui_pause
-        return 1
-    fi
-    printf '%s\n' "${port}"
+    printf '%s\n' "${spec}"
 }
 
 run_vpn_menu() {
@@ -224,7 +312,8 @@ run_vpn_menu() {
     tui_info "Настройки VPN/сервера не меняются, сам VPN не поднимается."
     echo ""
     tui_warn "Не поможет, если провайдер блокирует IP сервера или весь протокол."
-    tui_info "OpenVPN поверх TCP 443 обычно уже покрыт обычной TLS-стратегией."
+    tui_info "ProtonVPN обычно 51820/udp; точный порт можно не указывать."
+    tui_info "Proton Stealth (TCP/TLS 443) — это не WireGuard UDP, пресет не поможет."
     echo ""
 
     case "$(vpn_wg_mode)" in
@@ -236,7 +325,7 @@ run_vpn_menu() {
     printf "  1. Включить: реальный handshake-фейк (рекомендуется)\n"
     printf "     %b148-байтный initiation, repeats=11, только первые 2 пакета%b\n" "${DGRAY}" "${NC}"
     printf "  2. Включить: нулевой фейк (пример из readme zapret2)\n"
-    printf "  3. Выключить (убрать профиль и блоб)\n"
+    printf "  3. Выключить (убрать профиль, блоб и вернуть UDP-порты)\n"
     printf "  4. Показать текущий NFQWS2_OPT\n"
     printf "  0. Назад\n\n"
 
@@ -244,15 +333,15 @@ run_vpn_menu() {
     choice=$(tui_prompt "Выберите действие" "0")
     case "${choice}" in
         1)
-            local port
-            port=$(vpn_wg_prompt_port) || return 1
-            z2m_run_guarded vpn_wg_apply "${port}" real
+            local spec
+            spec=$(vpn_wg_prompt_spec) || return 1
+            z2m_run_guarded vpn_wg_apply "${spec}" real
             tui_pause
             ;;
         2)
-            local port
-            port=$(vpn_wg_prompt_port) || return 1
-            z2m_run_guarded vpn_wg_apply "${port}" zero
+            local spec
+            spec=$(vpn_wg_prompt_spec) || return 1
+            z2m_run_guarded vpn_wg_apply "${spec}" zero
             tui_pause
             ;;
         3)

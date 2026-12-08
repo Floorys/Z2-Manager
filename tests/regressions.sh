@@ -775,6 +775,36 @@ vpn_zero_profile() (
 )
 check "VPN zero preset keeps the upstream readme shape" vpn_zero_profile
 
+vpn_port_specs() (
+    local profile merged
+    profile=$(vpn_wg_profile auto real) || return 1
+    echo "${profile}" | grep -q -- '--filter-udp' && return 1
+    echo "${profile}" | grep -q -- 'filter-l7=wireguard' || return 1
+    profile=$(vpn_wg_profile common real) || return 1
+    echo "${profile}" | grep -q -- "--filter-udp=${VPN_WG_COMMON_PORTS}" || return 1
+    merged=$(vpn_wg_ports_for_spec common "443") || return 1
+    [ "${merged}" = "443,80,1194,5060,51820" ] || return 1
+    merged=$(vpn_wg_ports_for_spec auto "443") || return 1
+    [ "${merged}" = "1-65535" ]
+)
+check "VPN port specs support auto, common and a single port" vpn_port_specs
+
+vpn_auto_mode_restores_ports() (
+    fixture
+    zapret_get_ports_tcp() { echo "80,443"; }
+    zapret_get_ports_udp() { cat "${CASE_DIR}/udp" 2>/dev/null || echo "443"; }
+    zapret_set_ports() { printf '%s\n' "$2" > "${CASE_DIR}/udp"; }
+    zapret_set_opt() { printf 'NFQWS2_OPT="%s"\n' "$1" > "${ZAPRET2_CONFIG}"; }
+    zapret_get_opt() { echo "base-opt"; }
+    vpn_wg_apply auto real >/dev/null 2>&1 || return 1
+    [ "$(cat "${CASE_DIR}/udp")" = "1-65535" ] || return 1
+    grep -q 'filter-l7=wireguard' "${ZAPRET2_CONFIG}" || return 1
+    grep -q -- '--filter-udp' "${ZAPRET2_CONFIG}" && return 1
+    vpn_wg_disable >/dev/null 2>&1 || return 1
+    [ "$(cat "${CASE_DIR}/udp")" = "443" ]
+)
+check "VPN auto mode intercepts all UDP and disable restores the old list" vpn_auto_mode_restores_ports
+
 vpn_apply_enables_port() (
     fixture
     zapret_get_ports_tcp() { echo "80,443"; }
