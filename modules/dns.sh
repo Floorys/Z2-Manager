@@ -324,15 +324,16 @@ _setup_doh() {
 
         if [ "${doh_ok}" -ne 1 ]; then
             tui_error "DoH-прокси не прошёл проверку. Восстанавливаем предыдущую DNS-конфигурацию."
+            local rollback_ok=1
             /etc/init.d/https-dns-proxy stop >/dev/null 2>&1
-            uci import dhcp < "${dhcp_backup}" 2>/dev/null
-            uci commit dhcp 2>/dev/null
+            uci import dhcp < "${dhcp_backup}" 2>/dev/null || rollback_ok=0
+            uci commit dhcp 2>/dev/null || rollback_ok=0
             if [ -s "${doh_backup}" ]; then
-                uci import https-dns-proxy < "${doh_backup}" 2>/dev/null
-                uci commit https-dns-proxy 2>/dev/null
+                uci import https-dns-proxy < "${doh_backup}" 2>/dev/null || rollback_ok=0
+                uci commit https-dns-proxy 2>/dev/null || rollback_ok=0
             else
-                [ -z "${DNS_DOH_SECTION:-}" ] || uci -q delete "${DNS_DOH_SECTION}" 2>/dev/null
-                uci commit https-dns-proxy 2>/dev/null
+                [ -z "${DNS_DOH_SECTION:-}" ] || uci -q delete "${DNS_DOH_SECTION}" 2>/dev/null || true
+                uci commit https-dns-proxy 2>/dev/null || rollback_ok=0
             fi
             if [ "${doh_was_enabled}" -ne 1 ] && [ -x /etc/init.d/https-dns-proxy ]; then
                 /etc/init.d/https-dns-proxy disable >/dev/null 2>&1
@@ -341,12 +342,16 @@ _setup_doh() {
                 doh_fix_refresh || true
             fi
             if [ "${doh_was_running}" -eq 1 ]; then
-                /etc/init.d/https-dns-proxy restart >/dev/null 2>&1
+                /etc/init.d/https-dns-proxy restart >/dev/null 2>&1 || rollback_ok=0
             else
                 /etc/init.d/https-dns-proxy stop >/dev/null 2>&1
             fi
-            /etc/init.d/dnsmasq restart >/dev/null 2>&1
-            rm -f "${dhcp_backup}" "${doh_backup}"
+            /etc/init.d/dnsmasq restart >/dev/null 2>&1 || rollback_ok=0
+            if [ "${rollback_ok}" -eq 1 ]; then
+                rm -f "${dhcp_backup}" "${doh_backup}"
+            else
+                tui_error "Откат DNS не завершён. Резервные копии сохранены: ${dhcp_backup} ${doh_backup}"
+            fi
             tui_pause
             return 1
         fi
@@ -358,10 +363,17 @@ _setup_doh() {
         local ip1 ip2
         ip1=$(echo "${bootstrap_ips}" | cut -d',' -f1)
         ip2=$(echo "${bootstrap_ips}" | cut -d',' -f2)
-        dns_set_dnsmasq_servers 1 "${ip1}" "${ip2}"
-        uci set dhcp.@dnsmasq[0].noresolv="1"
-        uci commit dhcp
-        /etc/init.d/dnsmasq restart >/dev/null 2>&1
+        if ! dns_set_dnsmasq_servers 1 "${ip1}" "${ip2}"; then
+            tui_error "Не удалось записать DNS-серверы в dnsmasq."
+            tui_pause
+            return 1
+        fi
+        if ! uci set dhcp.@dnsmasq[0].noresolv="1" || ! uci commit dhcp; then
+            tui_error "Не удалось сохранить noresolv в dnsmasq."
+            tui_pause
+            return 1
+        fi
+        /etc/init.d/dnsmasq restart >/dev/null 2>&1 || tui_warn "dnsmasq не перезапустился — проверьте службу вручную."
         tui_success "DNS (${doh_name}) успешно настроен в dnsmasq!"
     fi
     tui_pause
@@ -393,11 +405,29 @@ _set_secure_dnsmasq() {
         *) tui_warn "Неверный выбор"; sleep 1; return ;;
     esac
 
+    if is_doh_running; then
+        local stop_doh
+        stop_doh=$(tui_prompt "Сейчас активен https-dns-proxy. Остановить его, чтобы dnsmasq использовал выбранные DNS? [y/N]" "Y")
+        case "${stop_doh}" in
+            y|Y|yes|YES) ;;
+            *) tui_info "Оставлено как есть."; tui_pause; return 0 ;;
+        esac
+        /etc/init.d/https-dns-proxy stop >/dev/null 2>&1
+        /etc/init.d/https-dns-proxy disable >/dev/null 2>&1
+    fi
+
     tui_info "Настройка ${d_name} (${d1}, ${d2}) в dnsmasq..."
-    dns_set_dnsmasq_servers 1 "${d1}" "${d2}"
-    uci set dhcp.@dnsmasq[0].noresolv="1"
-    uci commit dhcp
-    /etc/init.d/dnsmasq restart >/dev/null 2>&1
+    if ! dns_set_dnsmasq_servers 1 "${d1}" "${d2}"; then
+        tui_error "Не удалось записать DNS-серверы в dnsmasq."
+        tui_pause
+        return 1
+    fi
+    if ! uci set dhcp.@dnsmasq[0].noresolv="1" || ! uci commit dhcp; then
+        tui_error "Не удалось сохранить noresolv в dnsmasq."
+        tui_pause
+        return 1
+    fi
+    /etc/init.d/dnsmasq restart >/dev/null 2>&1 || tui_warn "dnsmasq не перезапустился — проверьте службу вручную."
     tui_success "${d_name} успешно установлен в dnsmasq!"
     tui_pause
 }
@@ -408,10 +438,17 @@ _disable_doh() {
         /etc/init.d/https-dns-proxy stop >/dev/null 2>&1
         /etc/init.d/https-dns-proxy disable >/dev/null 2>&1
     fi
-    dns_set_dnsmasq_servers 1
-    uci set dhcp.@dnsmasq[0].noresolv="0"
-    uci commit dhcp
-    /etc/init.d/dnsmasq restart >/dev/null 2>&1
+    if ! dns_set_dnsmasq_servers 1; then
+        tui_error "Не удалось сбросить список DNS в dnsmasq."
+        tui_pause
+        return 1
+    fi
+    if ! uci set dhcp.@dnsmasq[0].noresolv="0" || ! uci commit dhcp; then
+        tui_error "Не удалось сохранить настройки dnsmasq."
+        tui_pause
+        return 1
+    fi
+    /etc/init.d/dnsmasq restart >/dev/null 2>&1 || tui_warn "dnsmasq не перезапустился — проверьте службу вручную."
     tui_success "DNS успешно сброшен на параметры провайдера."
     tui_pause
 }
