@@ -98,6 +98,29 @@ invalid_apply_is_readonly() (
 )
 check "invalid options/ports fail before service changes" invalid_apply_is_readonly
 
+shell_metacharacters_rejected() (
+    fixture
+    local bad
+    for bad in 'x"y' 'x$(id)' 'x`id`' 'x\y' "$(printf 'x\ny')" "$(printf 'x\ry')"; do
+        zapret_set_opt "${bad}"
+        [ "$?" -eq 2 ] || return 1
+    done
+    cmp -s "${ZAPRET2_CONFIG}" "${CASE_DIR}/original" &&
+        [ "$(cat "${CASE_DIR}/restarts")" -eq 0 ]
+)
+check "options with shell metacharacters are rejected before any change" shell_metacharacters_rejected
+
+force_sync_keeps_user_exclusions() (
+    fixture
+    mkdir -p "${ZAPRET2_IPSET_DIR}"
+    printf 'my.example\n' > "${ZAPRET2_IPSET_DIR}/zapret-hosts-user-exclude.txt"
+    printf 'stale.example\n' > "${ZAPRET2_IPSET_DIR}/zapret-hosts-youtube.txt"
+    zapret_sync_hostlists 1 || return 1
+    grep -qx 'my.example' "${ZAPRET2_IPSET_DIR}/zapret-hosts-user-exclude.txt" &&
+        ! grep -qx 'stale.example' "${ZAPRET2_IPSET_DIR}/zapret-hosts-youtube.txt"
+)
+check "forced hostlist sync keeps user exclusions" force_sync_keeps_user_exclusions
+
 rollback_preserves_backup() (
     fixture
     FAIL_RESTART=1 FAIL_RESTORE=1
@@ -616,6 +639,42 @@ service_rejects_failed_sync() (
     ! zapret_restart
 )
 check "restart reports sync_config failure rather than success" service_rejects_failed_sync
+
+restart_reopens_daemon_gate() (
+    fixture
+    eval "${REAL_ZAPRET_RESTART}"
+    printf 'NFQWS2_ENABLE="0"\nNFQWS2_OPT="original"\n' > "${ZAPRET2_CONFIG}"
+    cat > "${ZAPRET2_INIT}" <<EOF
+#!/bin/sh
+[ "\$1" = "restart" ] || exit 1
+grep -q '^NFQWS2_ENABLE="1"' "${ZAPRET2_CONFIG}" || exit 1
+echo running > "${CASE_DIR}/status"
+EOF
+    chmod +x "${ZAPRET2_INIT}"
+    echo stopped > "${CASE_DIR}/status"
+    zapret_restart
+)
+check "restart after stop reopens the daemon gate instead of failing" restart_reopens_daemon_gate
+
+status_exit_codes() (
+    fixture
+    zapret_is_running() { return 0; }
+    [ "$(zapret_status)" = running ] || return 1
+    zapret_status >/dev/null 2>&1 || return 1
+    zapret_is_running() { return 1; }
+    [ "$(zapret_status)" = stopped ] || return 1
+    zapret_status >/dev/null 2>&1
+    [ "$?" -eq 3 ]
+)
+check "status prints running/stopped and exits 0/3" status_exit_codes
+
+manual_ports_are_not_expanded() (
+    fixture
+    zapret_set_ports "80,443" "443" || return 1
+    zapret_set_opt "candidate" || return 1
+    [ "$(zapret_get_ports_tcp)" = "80,443" ] && [ "$(zapret_get_ports_udp)" = "443" ]
+)
+check "manually set ports survive the next strategy apply" manual_ports_are_not_expanded
 
 doh_uses_correct_section() (
     fixture
