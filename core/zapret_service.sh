@@ -44,8 +44,10 @@ zapret_is_running() {
 zapret_status() {
     if zapret_is_running; then
         echo "running"
+        return 0
     else
         echo "stopped"
+        return 3
     fi
 }
 
@@ -155,6 +157,10 @@ zapret_stop() {
 }
 
 zapret_restart() {
+    # A previous "stop" closes the package's daemon gate (NFQWS2_ENABLE=0).
+    # Restart means "run it again": reopen the gate, leave autostart untouched.
+    zapret_set_daemon_enabled 1
+
     if [ -f "${ZAPRET2_SYNC}" ]; then
         chmod +x "${ZAPRET2_SYNC}" 2>/dev/null
         "${ZAPRET2_SYNC}" >/dev/null 2>&1 || return 1
@@ -194,6 +200,20 @@ zapret_get_opt() {
     echo "${val}"
 }
 
+# NFQWS2_OPT is written into a double-quoted shell assignment in
+# /opt/zapret2/config, which the zapret2 init wrapper sources. Reject anything
+# that could execute or break out of that assignment instead of escaping it.
+zapret_opt_is_safe() {
+    case "$1" in
+        ''|*'"'*|*'$'*|*'`'*|*\\*) return 1 ;;
+    esac
+    # A newline would make every grep-based reader see a truncated value.
+    [ "$(printf '%s' "$1" | wc -l)" -eq 0 ] || return 1
+    # CR/tab are not metacharacters, but they corrupt the argument on the way
+    # to nfqws2. BusyBox tr does not expand [:cntrl:], so name them explicitly.
+    [ "$(printf '%s' "$1" | tr -d '\t\r')" = "$1" ]
+}
+
 # Write NFQWS2_OPT safely to /opt/zapret2/config
 # - Handles multiline values by discarding continuation lines up to the closing quote
 # - Passes replacement value via ENVIRON to prevent awk -v backslash unescaping
@@ -201,12 +221,8 @@ zapret_write_opt_to_config() {
     local opt_val="$1"
     [ -f "${ZAPRET2_CONFIG}" ] || return 0
 
-    # NFQWS2 options are stored in one double-quoted shell assignment. Generated
-    # strategies never require literal quotes, so reject them instead of silently
-    # changing an arbitrary user value.
-    case "${opt_val}" in
-        *\"*) return 1 ;;
-    esac
+    # Reject shell metacharacters instead of silently changing a user value.
+    zapret_opt_is_safe "${opt_val}" || return 1
     z2m_prepare_runtime || return 1
     local tmp_cfg
     tmp_cfg=$(mktemp "${Z2M_TMP}/cfg.XXXXXX") || return 1
@@ -725,6 +741,9 @@ zapret_set_ports_raw() {
     fi
 
     [ "${rc}" -eq 0 ] && [ "${wrote}" -eq 1 ] || return 1
+    # From now on these are the user's explicit ports: do not "fix" them on the
+    # next strategy apply (see zapret_ensure_full_ports).
+    : > "${ZAPRET2_DIR}/.z2m-ports-manual" 2>/dev/null
     zapret_restart
 }
 
@@ -748,6 +767,8 @@ zapret_validate_ports() {
 zapret_ensure_full_ports() {
     local cur_tcp cur_udp changed=0
     local rc=0 wrote=0
+    # A manual choice (menu 5) is authoritative, even if it is the minimal set.
+    [ -f "${ZAPRET2_DIR}/.z2m-ports-manual" ] && return 0
     cur_tcp=$(zapret_get_ports_tcp)
     cur_udp=$(zapret_get_ports_udp)
 
@@ -804,7 +825,7 @@ zapret_ensure_full_ports() {
 # Safely writes without sed corruption (&, quotes, slashes) and pauses for stabilization
 zapret_set_opt() {
     [ -n "${1:-}" ] || return 2
-    case "$1" in *\"*) return 2 ;; esac
+    zapret_opt_is_safe "$1" || return 2
     if [ "${Z2M_GUARDED:-0}" != 1 ]; then
         z2m_run_guarded zapret_apply_opt "$@"
         return $?
@@ -829,10 +850,8 @@ zapret_apply_opt() {
 
 zapret_set_opt_raw() {
     local new_opt="$1"
-    case "${new_opt}" in
-        *\"*) return 2 ;;
-    esac
     [ -n "${new_opt}" ] || return 2
+    zapret_opt_is_safe "${new_opt}" || return 2
     local rc=0
 
     # Without the flat config nothing can start: fail here instead of writing a
@@ -892,6 +911,10 @@ zapret_sync_hostlists() {
         for f in "${src_dir}"/*.txt; do
             [ -f "${f}" ] || continue
             [ "${force}" = "1" ] || [ ! -f "${dst_dir}/${f##*/}" ] || continue
+            # Exclusions are edited by the user; a forced sync must not eat them.
+            if [ "${force}" = "1" ]; then
+                case "${f##*/}" in zapret-hosts-user-exclude.txt) continue ;; esac
+            fi
             cp -f "${f}" "${dst_dir}/" 2>/dev/null || return 1
         done
         chmod 644 "${dst_dir}"/*.txt 2>/dev/null || true

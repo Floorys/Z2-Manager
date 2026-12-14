@@ -147,13 +147,11 @@ run_custom_strategy_menu() {
         tui_pause
         return 0
     fi
-    case "${line}" in
-        *'"'*)
-            tui_error "В строке есть кавычки: они ломают /opt/zapret2/config."
-            tui_pause
-            return 1
-            ;;
-    esac
+    if ! zapret_opt_is_safe "${line}"; then
+        tui_error "В строке есть символы, которые ломают или выполняют /opt/zapret2/config: \" \$ \` \\ и перевод строки."
+        tui_pause
+        return 1
+    fi
 
     local args unknown go ok
     args=$(custom_strategy_normalize "${line}") || {

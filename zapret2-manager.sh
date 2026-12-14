@@ -200,8 +200,7 @@ service_menu() {
             2)
                 tui_info "Остановка службы zapret2..."
                 if zapret_stop; then
-                    zapret_set_enabled 0
-                    tui_success "Служба остановлена, автозапуск отключён (run_on_boot=0)."
+                    tui_success "Служба остановлена. Автозапуск не изменён (пункты 5/6)."
                 else
                     tui_error "Не удалось остановить процесс nfqws2!"
                     tui_info "Для диагностики выполните: logread | grep -i nfqws"

@@ -34,7 +34,9 @@ ZAPRET2_INIT="/etc/init.d/zapret2"
 ZAPRET2_SYNC="${ZAPRET2_DIR}/sync_config.sh"
 ZAPRET2_FAKE_DIR="${ZAPRET2_DIR}/files/fake"
 ZAPRET2_IPSET_DIR="${ZAPRET2_DIR}/ipset"
-ZAPRET2_BIN="${ZAPRET2_DIR}/nfqws2"
+# zapret2 1.0.x ships nfqws2 under nfq2/; older/custom layouts may differ and
+# are covered by the remaining checks in zapret_is_installed().
+ZAPRET2_BIN="${ZAPRET2_DIR}/nfq2/nfqws2"
 
 # OpenWrt UCI Configuration File
 UCI_CONFIG="/etc/config/zapret2"
