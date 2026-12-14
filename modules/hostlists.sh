@@ -15,10 +15,10 @@ run_hostlists_menu() {
         tui_header "📁 Управление списками доменов и исключений"
 
         local dc_count=0 yt_count=0 ex_count=0 usr_count=0
-        [ -f "${ZAPRET2_IPSET_DIR}/zapret-hosts-discord.txt" ] && dc_count=$(grep -c "^[^#]" "${ZAPRET2_IPSET_DIR}/zapret-hosts-discord.txt" 2>/dev/null || echo 0)
-        [ -f "${ZAPRET2_IPSET_DIR}/zapret-hosts-youtube.txt" ] && yt_count=$(grep -c "^[^#]" "${ZAPRET2_IPSET_DIR}/zapret-hosts-youtube.txt" 2>/dev/null || echo 0)
-        [ -f "${ZAPRET2_IPSET_DIR}/zapret-hosts-user-exclude.txt" ] && ex_count=$(grep -c "^[^#]" "${ZAPRET2_IPSET_DIR}/zapret-hosts-user-exclude.txt" 2>/dev/null || echo 0)
-        [ -f "${ZAPRET2_IPSET_DIR}/zapret-hosts-user.txt" ] && usr_count=$(grep -c "^[^#]" "${ZAPRET2_IPSET_DIR}/zapret-hosts-user.txt" 2>/dev/null || echo 0)
+        [ -f "${ZAPRET2_IPSET_DIR}/zapret-hosts-discord.txt" ] && dc_count=$(grep -c "^[^#]" "${ZAPRET2_IPSET_DIR}/zapret-hosts-discord.txt" 2>/dev/null || :)
+        [ -f "${ZAPRET2_IPSET_DIR}/zapret-hosts-youtube.txt" ] && yt_count=$(grep -c "^[^#]" "${ZAPRET2_IPSET_DIR}/zapret-hosts-youtube.txt" 2>/dev/null || :)
+        [ -f "${ZAPRET2_IPSET_DIR}/zapret-hosts-user-exclude.txt" ] && ex_count=$(grep -c "^[^#]" "${ZAPRET2_IPSET_DIR}/zapret-hosts-user-exclude.txt" 2>/dev/null || :)
+        [ -f "${ZAPRET2_IPSET_DIR}/zapret-hosts-user.txt" ] && usr_count=$(grep -c "^[^#]" "${ZAPRET2_IPSET_DIR}/zapret-hosts-user.txt" 2>/dev/null || :)
 
         printf "  1. Домены Discord      %b(активно: %s)%b\n" "${DGRAY}" "${dc_count}" "${NC}"
         printf "  2. Домены YouTube      %b(активно: %s)%b\n" "${DGRAY}" "${yt_count}" "${NC}"
@@ -48,9 +48,22 @@ run_hostlists_menu() {
                 _add_custom_domain
                 ;;
             6)
-                zapret_sync_hostlists 1
-                tui_success "Списки успешно синхронизированы!"
-                tui_pause
+                local confirm_sync
+                confirm_sync=$(tui_prompt "Перезаписать стандартные списки? Ваши исключения сохранятся [y/N]" "N")
+                case "${confirm_sync}" in
+                    y|Y|yes|YES)
+                        if zapret_sync_hostlists 1; then
+                            tui_success "Списки успешно синхронизированы!"
+                        else
+                            tui_error "Не удалось синхронизировать списки: проверьте /opt/zapret2/ipset."
+                        fi
+                        tui_pause
+                        ;;
+                    *)
+                        tui_info "Отменено."
+                        sleep 1
+                        ;;
+                esac
                 ;;
             0)
                 break

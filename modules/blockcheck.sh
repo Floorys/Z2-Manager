@@ -74,9 +74,8 @@ blockcheck_stop_service() {
 }
 
 blockcheck_worker() {
-    local domains="$1" level="$2" script rcfile rc bc_pid tail_pid
+    local domains="$1" level="$2" script rc bc_pid tail_pid
     script=$(blockcheck_path) || return 1
-    rcfile="${BLOCKCHECK_LOG}.rc"
 
     tui_info "Останавливаю службу zapret2 (иначе тест недостоверен)..."
     if ! blockcheck_stop_service; then
@@ -88,34 +87,46 @@ blockcheck_worker() {
     tui_info "Отчёт пишется в ${BLOCKCHECK_LOG} и показывается ниже."
     echo ""
     : > "${BLOCKCHECK_LOG}"
-    rm -f "${rcfile}"   # a stale code from a killed run must not look like this one's
-    # Background child: an interrupt must be able to stop blockcheck2 itself,
-    # otherwise it keeps rewriting firewall rules after the menu returns.
-    (
-        BATCH=1 TEST=standard DOMAINS="${domains}" IPVS="$(blockcheck_ipvs)" \
-        ENABLE_HTTP=1 ENABLE_HTTPS_TLS12=1 ENABLE_HTTPS_TLS13=1 ENABLE_HTTP3=0 \
-        REPEATS=1 PARALLEL=0 SCANLEVEL="${level}"
-        export BATCH TEST DOMAINS IPVS ENABLE_HTTP ENABLE_HTTPS_TLS12
-        export ENABLE_HTTPS_TLS13 ENABLE_HTTP3 REPEATS PARALLEL SCANLEVEL
-        sh "${script}"
-        printf '%s\n' "$?" > "${rcfile}"
-    ) >> "${BLOCKCHECK_LOG}" 2>&1 &
+    # Run blockcheck2 itself in the background, not in a wrapper subshell: a
+    # POSIX async subshell ignores SIGINT, so Ctrl+C used to hang in `wait`
+    # until the test finished. TERM reaches the shell we started here.
+    BATCH=1 TEST=standard DOMAINS="${domains}" IPVS="$(blockcheck_ipvs)" \
+    ENABLE_HTTP=1 ENABLE_HTTPS_TLS12=1 ENABLE_HTTPS_TLS13=1 ENABLE_HTTP3=0 \
+    REPEATS=1 PARALLEL=0 SCANLEVEL="${level}" \
+        sh "${script}" >> "${BLOCKCHECK_LOG}" 2>&1 &
     bc_pid=$!
     tail -n +1 -f "${BLOCKCHECK_LOG}" 2>/dev/null &
     tail_pid=$!
 
-    # Override the guard's signal traps: stop the child first, then exit with
-    # the same code the guard expects, so it still restores the service.
-    trap 'kill -INT "${bc_pid}" 2>/dev/null; wait "${bc_pid}" 2>/dev/null; kill "${tail_pid}" 2>/dev/null; exit 143' TERM
-    trap 'kill -INT "${bc_pid}" 2>/dev/null; wait "${bc_pid}" 2>/dev/null; kill "${tail_pid}" 2>/dev/null; exit 130' INT
+    # The guard restores the service through its EXIT trap, so the worker must
+    # stop the child, then exit with the code the guard expects.
+    stop_blockcheck() {
+        trap '' INT TERM HUP
+        kill -TERM "${bc_pid}" 2>/dev/null
+        local n=0
+        while kill -0 "${bc_pid}" 2>/dev/null; do
+            n=$((n + 1))
+            if [ "${n}" -ge 5 ]; then
+                kill -KILL "${bc_pid}" 2>/dev/null
+                break
+            fi
+            sleep 1
+        done
+        kill -TERM "${tail_pid}" 2>/dev/null
+        exit "$1"
+    }
+    trap 'stop_blockcheck 143' TERM
+    trap 'stop_blockcheck 130' INT
 
     wait "${bc_pid}" 2>/dev/null
+    rc=$?
     kill "${tail_pid}" 2>/dev/null
     wait "${tail_pid}" 2>/dev/null
+    # `trap -` would let TERM kill the worker before its EXIT recovery runs.
     trap - TERM INT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
 
-    rc=$(cat "${rcfile}" 2>/dev/null)
-    rm -f "${rcfile}"
     [ -n "${rc}" ] || rc=1
     return "${rc}"
 }

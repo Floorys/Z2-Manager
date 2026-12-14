@@ -277,10 +277,11 @@ catalog_autoselect() {
                 chosen_idx="${best_idx}"
                 ;;
             *)
-                if [ "${user_pick}" -ge 1 ] && [ "${user_pick}" -le "${CATALOG_COUNT}" ]; then
+                if [ "${user_pick}" -ge 1 ] && [ "${user_pick}" -le "${CATALOG_COUNT}" ] &&
+                   grep -q "^${user_pick}[|]" "${res_file}"; then
                     chosen_idx="${user_pick}"
                 else
-                    tui_warn "Неверный номер. Применяется рекомендованная стратегия (${best_idx})."
+                    tui_warn "Стратегия #${user_pick} не тестировалась. Применяется рекомендованная (${best_idx})."
                     chosen_idx="${best_idx}"
                 fi
                 ;;

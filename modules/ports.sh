@@ -33,17 +33,17 @@ quic_is_blocked() {
 
 quic_block_enable() {
     command -v uci >/dev/null 2>&1 || return 1
-    uci set firewall.block_quic=rule
-    uci set firewall.block_quic.name='Block-QUIC'
-    uci set firewall.block_quic.src='lan'
-    uci set firewall.block_quic.dest='wan'
-    uci set firewall.block_quic.proto='udp'
-    uci set firewall.block_quic.dest_port='443'
-    uci set firewall.block_quic.target='REJECT'
-    uci set firewall.block_quic.enabled='1'
+    uci set firewall.block_quic=rule || return 1
+    uci set firewall.block_quic.name='Block-QUIC' || return 1
+    uci set firewall.block_quic.src='lan' || return 1
+    uci set firewall.block_quic.dest='wan' || return 1
+    uci set firewall.block_quic.proto='udp' || return 1
+    uci set firewall.block_quic.dest_port='443' || return 1
+    uci set firewall.block_quic.target='REJECT' || return 1
+    uci set firewall.block_quic.enabled='1' || return 1
     uci commit firewall || return 1
     if [ -x /etc/init.d/firewall ]; then
-        /etc/init.d/firewall reload >/dev/null 2>&1
+        /etc/init.d/firewall reload >/dev/null 2>&1 || return 1
     fi
     return 0
 }
@@ -52,7 +52,7 @@ quic_block_disable() {
     command -v uci >/dev/null 2>&1 || return 1
     local changed=0
     if [ -n "$(uci -q get firewall.block_quic)" ]; then
-        uci delete firewall.block_quic
+        uci delete firewall.block_quic || return 1
         changed=1
     fi
     local i=0 name
@@ -60,9 +60,12 @@ quic_block_disable() {
         uci -q get "firewall.@rule[${i}]" >/dev/null 2>&1 || break
         name=$(uci -q get "firewall.@rule[${i}].name")
         if [ "${name}" = "Block-QUIC" ]; then
-            uci delete "firewall.@rule[${i}]"
-            changed=1
-            continue
+            # Only skip the index when the element really moved; otherwise a
+            # failed delete would keep the same rule at i forever.
+            if uci delete "firewall.@rule[${i}]" 2>/dev/null; then
+                changed=1
+                continue
+            fi
         fi
         i=$((i + 1))
     done
@@ -84,6 +87,16 @@ quic_block_toggle() {
             tui_error "Не удалось отключить блокировку QUIC в firewall."
         fi
     else
+        local ans
+        ans=$(tui_prompt "UDP 443 будет заблокирован для всех устройств LAN. Включить? [y/N]" "N")
+        case "${ans}" in
+            y|Y|yes|YES) ;;
+            *)
+                tui_info "Отменено."
+                tui_pause
+                return 0
+                ;;
+        esac
         tui_info "Включаем блокировку QUIC (REJECT UDP 443)..."
         if quic_block_enable; then
             tui_success "Блокировка QUIC включена! YouTube в браузерах теперь мгновенно работает по TCP без буферизации."
@@ -180,9 +193,9 @@ run_ports_menu() {
                 tui_pause
                 ;;
             5)
-                tui_info "Сброс портов на стандартные минимальные (80,443 / 443)..."
+                tui_info "Сброс портов на минимальные (80,443 / 443); стратегия больше не будет их расширять..."
                 if zapret_set_ports "80,443" "443"; then
-                    tui_success "Порты сброшены."
+                    tui_success "Порты сброшены и зафиксированы."
                 else
                     tui_error "Не удалось сбросить порты."
                 fi
