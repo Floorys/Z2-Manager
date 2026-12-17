@@ -279,7 +279,7 @@ strategy_menu() {
         tui_banner
         tui_header "Подбор и тестирование стратегий"
 
-        printf "  1. Автоподбор из каталога           %b(быстрая проверка %s проверенных стратегий)%b\n" "${DGRAY}" "${CATALOG_COUNT}" "${NC}"
+        printf "  1. Автоподбор стратегий             %b(быстрая проверка %s стратегий: каталог + Flowseal 2.0)%b\n" "${DGRAY}" "$(( CATALOG_COUNT + FLOWSEAL_COUNT ))" "${NC}"
         printf "  2. Двухпроходный генератор          %b(полный алгоритм Asterlike: Discord + YouTube)%b\n" "${DGRAY}" "${NC}"
         printf "  3. Тестирование только YouTube      %b(подбор стратегии для видео и googlevideo)%b\n" "${DGRAY}" "${NC}"
         printf "  4. Тестирование только Discord      %b(подбор стратегии для Gateway и CDN)%b\n" "${DGRAY}" "${NC}"
@@ -699,7 +699,7 @@ case "$1" in
         printf "Zapret2-Manager v%s\n\n" "${Z2M_VERSION}"
         printf "Использование:\n"
         printf "  z2m | zsm                         Интерактивное меню\n"
-        printf "  z2m -a  | --autoselect           Автоподбор лучшей стратегии из каталога\n"
+        printf "  z2m -a  | --autoselect           Автоподбор: каталог + Flowseal 2.0\n"
         printf "  z2m -g  | --generate             Запуск двухпроходного генератора связок Asterlike\n"
         printf "  z2m -yt | --youtube              Тестирование стратегий только для YouTube\n"
         printf "  z2m -dc | --discord              Тестирование стратегий только для Discord\n"

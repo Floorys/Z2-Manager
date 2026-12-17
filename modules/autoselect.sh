@@ -7,6 +7,7 @@
 . "${Z2M_DIR}/core/probe.sh"
 . "${Z2M_DIR}/core/zapret_service.sh"
 . "${Z2M_DIR}/strategies/catalog.sh"
+. "${Z2M_DIR}/strategies/flowseal.sh"
 
 run_strategy_autoselect() {
     z2m_run_guarded catalog_autoselect "${ALL_PROBE_HOSTS}" "Автоподбор из каталога"
@@ -26,6 +27,17 @@ catalog_has_video() {
         *youtube*|*googlevideo*) return 0 ;;
     esac
     return 1
+}
+
+# Candidate numbering: 1..CATALOG_COUNT are the regular catalog, the following
+# numbers are the Flowseal 2.0 domain-profile pack.
+autoselect_candidate_name() {
+    local idx="$1"
+    if [ "${idx}" -gt "${CATALOG_COUNT}" ]; then
+        printf 'Flowseal 2.0 — %s' "$(flowseal_get_name "$(( idx - CATALOG_COUNT ))")"
+    else
+        catalog_get_name "${idx}"
+    fi
 }
 
 # Sum the two repeats, avoiding integer-average ties and false perfect results.
@@ -81,6 +93,10 @@ AUTOSELECT_YT_IDX=0
 # Build the opt for a catalog entry, swapping in the selected YouTube pair.
 autoselect_build_opt() {
     local idx="$1" frag dc yt fb voice gv
+    if [ "${idx}" -gt "${CATALOG_COUNT}" ]; then
+        flowseal_get_opt "$(( idx - CATALOG_COUNT ))"
+        return $?
+    fi
     if [ -z "${AUTOSELECT_YT_FRAGS}" ]; then
         catalog_get_opt "${idx}"
         return $?
@@ -158,7 +174,10 @@ catalog_autoselect() {
     base_fail=$(echo "${baseline}" | awk '{print ($2 - $1) + 0}')
     base_vok=$(echo "${baseline}" | awk '{print $5 + 0}')
     base_vkbps=$(echo "${baseline}" | awk '{print $6 + 0}')
+    local total_candidates=$(( CATALOG_COUNT + ${FLOWSEAL_COUNT:-0} ))
     tui_info "Текущая стратегия: доступно ${base_ok}/${base_total} (ошибок: ${base_fail})"
+    [ "${FLOWSEAL_COUNT:-0}" -eq 0 ] ||
+        tui_info "В переборе ${total_candidates} стратегий: каталог (${CATALOG_COUNT}) + Flowseal 2.0 (${FLOWSEAL_COUNT})."
     if catalog_has_video "${hosts}"; then
         if [ "${base_vok}" -eq 1 ]; then
             tui_success "Видео YouTube: поток идёт (${base_vkbps} КБ/с)."
@@ -182,10 +201,10 @@ catalog_autoselect() {
     local res_file="${Z2M_TMP}/results.$$"
     : > "${res_file}" 2>/dev/null
 
-    while [ "${i}" -le "${CATALOG_COUNT}" ]; do
-        name=$(catalog_get_name "${i}")
+    while [ "${i}" -le "${total_candidates}" ]; do
+        name=$(autoselect_candidate_name "${i}")
         opt=$(autoselect_build_opt "${i}")
-        printf "\r\033[K%b[..] Тест: %s [%s/%s]%b" "${YELLOW}" "${name}" "${i}" "${CATALOG_COUNT}" "${NC}"
+        printf "\r\033[K%b[..] Тест: %s [%s/%s]%b" "${YELLOW}" "${name}" "${i}" "${total_candidates}" "${NC}"
         if [ -z "${opt}" ] || ! zapret_set_opt "${opt}"; then
             printf "\r\033[K"
             tui_warn "${name}: не удалось применить; предыдущая конфигурация восстановлена."
@@ -227,9 +246,9 @@ catalog_autoselect() {
     fi
 
     local best_name
-    best_name=$(catalog_get_name "${best_idx}")
+    best_name=$(autoselect_candidate_name "${best_idx}")
     echo ""
-    tui_success "Лучший результат в каталоге: #${best_idx} «${best_name}» (${best_ok}/${best_total}, ошибок: ${best_fail})."
+    tui_success "Лучший результат: #${best_idx} «${best_name}» (${best_ok}/${best_total}, ошибок: ${best_fail})."
 
     # Equal results also retain the user's configuration by default.
     if [ "${best_score}" -lt "${base_score}" ] || {
@@ -237,7 +256,7 @@ catalog_autoselect() {
     }; then
         tui_warn "Ваша текущая стратегия уже даёт ${base_ok}/${base_total} (ошибок: ${base_fail}) — замена не даст улучшения."
         local answer
-        answer=$(tui_prompt "Всё равно выбрать и применить стратегию из каталога? [y/N]" "N")
+        answer=$(tui_prompt "Всё равно выбрать и применить лучшую из перебранных? [y/N]" "N")
         case "${answer}" in
             y|Y|yes|YES) ;;
             *)
@@ -277,7 +296,7 @@ catalog_autoselect() {
                 chosen_idx="${best_idx}"
                 ;;
             *)
-                if [ "${user_pick}" -ge 1 ] && [ "${user_pick}" -le "${CATALOG_COUNT}" ] &&
+                if [ "${user_pick}" -ge 1 ] && [ "${user_pick}" -le "${total_candidates}" ] &&
                    grep -q "^${user_pick}[|]" "${res_file}"; then
                     chosen_idx="${user_pick}"
                 else
@@ -292,8 +311,8 @@ catalog_autoselect() {
     opt=$(autoselect_build_opt "${chosen_idx}")
     zapret_set_opt "${opt}" || return 1
     z2m_transaction_commit
-    tui_success "Применена стратегия: $(catalog_get_name "${chosen_idx}")"
-    if [ "${AUTOSELECT_YT_IDX:-0}" -gt 0 ]; then
+    tui_success "Применена стратегия: $(autoselect_candidate_name "${chosen_idx}")"
+    if [ "${chosen_idx}" -le "${CATALOG_COUNT}" ] && [ "${AUTOSELECT_YT_IDX:-0}" -gt 0 ]; then
         tui_info "YouTube-часть взята из #${AUTOSELECT_YT_IDX} «$(catalog_get_name "${AUTOSELECT_YT_IDX}")»."
     fi
     if catalog_has_video "${hosts}"; then

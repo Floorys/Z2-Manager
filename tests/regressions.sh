@@ -167,6 +167,7 @@ check "snapshot restores both UCI and flat config" snapshot_uci_and_flat
 
 selector_fixture() {
     CATALOG_COUNT=1
+    FLOWSEAL_COUNT=0
     catalog_get_name() { echo candidate; }
     catalog_get_opt() { echo candidate; }
     probe_youtube_video() { echo '1 262144 800'; }
@@ -795,6 +796,25 @@ autoselect_mixes_youtube() (
     echo "${opt}" | grep -q -- 'discord_ip_discovery'
 )
 check "autoselect splices the best YouTube pair into a general candidate" autoselect_mixes_youtube
+
+autoselect_includes_flowseal() (
+    fixture
+    selector_fixture
+    FLOWSEAL_COUNT=1
+    flowseal_get_name() { echo "test-flowseal"; }
+    flowseal_get_opt() { echo "flowseal-opt"; }
+    probe_host_list() {
+        case "$(zapret_get_opt)" in
+            flowseal-opt) echo '3 3 15 15' ;;
+            original) echo '0 3 0 15' ;;
+            *) echo '1 3 5 15' ;;
+        esac
+    }
+    probe_youtube_video() { echo '1 262144 800'; }
+    run_strategy_autoselect >/dev/null 2>&1 || return 1
+    [ "$(zapret_get_opt)" = "flowseal-opt" ]
+)
+check "autoselect includes Flowseal 2.0 candidates and can select one" autoselect_includes_flowseal
 
 # ---------------------------------------------------------------------------
 # Flowseal 2.0 domain-profile pack
