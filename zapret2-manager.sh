@@ -10,7 +10,7 @@ case "${1:-}" in
         ;;
     ''|--autoselect|-a|--generate|-g|--youtube|-yt|--discord|-dc|\
     --discord-voice|-dv|--voice|--doh-fix|--ports|-p|--quic|-q|--restart|-r|\
-    --blockcheck|-bc|--custom-strategy|-cs|--vpn|--update-zapret|-uz|--update-all|-ua|--update|-u)
+    --blockcheck|-bc|--custom-strategy|-cs|--vpn|--flowseal|-fs|--update-zapret|-uz|--update-all|-ua|--update|-u)
         if [ "$(id -u 2>/dev/null)" != "0" ]; then
             printf "Ошибка: эта операция Zapret2-Manager требует прав root!\n" >&2
             printf "Запустите команду через sudo или войдите под учетной записью root.\n" >&2
@@ -60,6 +60,7 @@ for _mod in \
     "${Z2M_DIR}/core/combo_builder.sh" \
     "${Z2M_DIR}/strategies/candidates.sh" \
     "${Z2M_DIR}/strategies/catalog.sh" \
+    "${Z2M_DIR}/strategies/flowseal.sh" \
     "${Z2M_DIR}/modules/autoselect.sh" \
     "${Z2M_DIR}/modules/generator.sh" \
     "${Z2M_DIR}/modules/diagnostics.sh" \
@@ -320,6 +321,50 @@ strategy_menu() {
 
 # 3. Меню выбора стратегий из каталога
 # Task 5: Check case for non-numeric input first to prevent ash "bad number" errors
+flowseal_menu() {
+    tui_banner
+    tui_header "Flowseal 2.0 — 24 сборки"
+    tui_info "Портированы доменные профили Flowseal ${FLOWSEAL_VERSION} (${FLOWSEAL_SOURCE_COMMIT})."
+    tui_info "Без IP-профилей, GameFilter и YouTube WS."
+    echo ""
+    flowseal_list
+    printf "   0. Назад\n\n"
+
+    local sel
+    sel=$(tui_prompt "Выберите сборку Flowseal (0 для отмены)" "0")
+    case "${sel}" in
+        0|q|Q)
+            return 0
+            ;;
+        ''|*[!0-9]*)
+            tui_warn "Неверный ввод: укажите число от 1 до ${FLOWSEAL_COUNT}."
+            sleep 1
+            return 1
+            ;;
+    esac
+
+    if [ "${sel}" -lt 1 ] || [ "${sel}" -gt "${FLOWSEAL_COUNT}" ]; then
+        tui_warn "Номер вне диапазона (1-${FLOWSEAL_COUNT})."
+        sleep 1
+        return 1
+    fi
+
+    local chosen_name chosen_opt
+    chosen_name=$(flowseal_get_name "${sel}")
+    chosen_opt=$(flowseal_get_opt "${sel}") || {
+        tui_error "Не удалось собрать стратегию Flowseal."
+        tui_pause
+        return 1
+    }
+    tui_info "Применяем сборку Flowseal: «${chosen_name}»..."
+    if zapret_set_opt "${chosen_opt}"; then
+        tui_success "Стратегия Flowseal успешно применена!"
+    else
+        tui_error "Не удалось применить стратегию или перезапустить Zapret2."
+    fi
+    tui_pause
+}
+
 manual_catalog_menu() {
     tui_banner
     tui_header "Каталог проверенных стратегий"
@@ -332,12 +377,17 @@ manual_catalog_menu() {
         printf "  %b%2s.%b %s %b%s%b\n" "${BOLD}" "${i}" "${NC}" "$(tui_pad "${name}" 44)" "${DGRAY}" "${tagline}" "${NC}"
         i=$(( i + 1 ))
     done
+    printf "     %bF.%b %bFlowseal 2.0%b — 24 сборки (доменные профили)\n" "${BOLD}" "${NC}" "${CYAN}" "${NC}"
     printf "   0. Назад в главное меню\n\n"
 
     local sel
-    sel=$(tui_prompt "Выберите номер стратегии для применения (0 для отмены)" "0")
+    sel=$(tui_prompt "Выберите номер стратегии или F для Flowseal 2.0 (0 для отмены)" "0")
     case "${sel}" in
         0|q|Q)
+            return 0
+            ;;
+        f|F)
+            flowseal_menu
             return 0
             ;;
         ''|*[!0-9]*)
@@ -436,7 +486,7 @@ main_menu() {
 
         printf "  %b1.%b %bНастройка и служба Zapret2%b    %b(статус, запуск, перезапуск, автозапуск)%b\n" "${BOLD}" "${NC}" "${BLUE}" "${NC}" "${DGRAY}" "${NC}"
         printf "  %b2.%b %bПодбор и генерация стратегий%b  %b(генератор Asterlike, автоподбор, тесты)%b\n" "${BOLD}" "${NC}" "${MAGENTA}" "${NC}" "${DGRAY}" "${NC}"
-        printf "  %b3.%b %bКаталог готовых стратегий%b     %b(%s пресетов: YouTube-пак, Flowseal, VK...)%b\n" "${BOLD}" "${NC}" "${WHITE}" "${NC}" "${DGRAY}" "${CATALOG_COUNT}" "${NC}"
+        printf "  %b3.%b %bКаталог готовых стратегий%b     %b(%s пресетов + Flowseal 2.0: 24)%b\n" "${BOLD}" "${NC}" "${WHITE}" "${NC}" "${DGRAY}" "${CATALOG_COUNT}" "${NC}"
         printf "  %b4.%b %bИсправление Discord Voice%b     %b(звонки, RTC, custom.d script #50)%b\n" "${BOLD}" "${NC}" "${MAGENTA}" "${NC}" "${DGRAY}" "${NC}"
         printf "  %b5.%b %bПорты перехвата и блок QUIC%b   %b(порты TCP/UDP, блок UDP 443 для YouTube)%b\n" "${BOLD}" "${NC}" "${CYAN}" "${NC}" "${DGRAY}" "${NC}"
         printf "  %b6.%b %bНастройка DNS и DoH%b           %b(Google, Quad9, Xbox, Malw, фикс DoH)%b\n" "${BOLD}" "${NC}" "${GREEN}" "${NC}" "${DGRAY}" "${NC}"
@@ -594,6 +644,26 @@ case "$1" in
         run_vpn_menu
         exit $?
         ;;
+    --flowseal|-fs)
+        z2m_bootstrap
+        if [ -z "${2:-}" ]; then
+            flowseal_list
+            exit 0
+        fi
+        case "${2}" in
+            ''|*[!0-9]*|0)
+                printf "Ошибка: номер сборки Flowseal должен быть от 1 до %s.\n" "${FLOWSEAL_COUNT}" >&2
+                exit 2
+                ;;
+        esac
+        if [ "${2}" -gt "${FLOWSEAL_COUNT}" ]; then
+            printf "Ошибка: номер сборки Flowseal должен быть от 1 до %s.\n" "${FLOWSEAL_COUNT}" >&2
+            exit 2
+        fi
+        _z2m_flowseal_opt=$(flowseal_get_opt "${2}") || exit 1
+        zapret_set_opt "${_z2m_flowseal_opt}"
+        exit $?
+        ;;
     --restart|-r)
         zapret_restart
         exit $?
@@ -641,6 +711,7 @@ case "$1" in
         printf "  z2m -bc | --blockcheck           BlockCheck2: глубокий тест DPI (для опытных)\n"
         printf "  z2m -cs | --custom-strategy      Своя стратегия: вставить, проверить, применить\n"
         printf "  z2m --vpn                        VPN: обход блокировки WireGuard (эксперим.)\n"
+        printf "  z2m -fs | --flowseal [N]         Flowseal 2.0: список или применить сборку N\n"
         printf "  z2m -u  | --update               Центр обновлений (интерактивное меню)\n"
         printf "  z2m -uz | --update-zapret       Обновление пакета Zapret2 до актуальной версии\n"
         printf "  z2m -cu | -c | --check-update    Быстрая проверка доступных обновлений\n"

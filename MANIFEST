@@ -6,6 +6,19 @@ core/probe.sh
 core/tui.sh
 core/zapret_service.sh
 fake/4pda.bin
+fake/flowseal_ACTIVE_DISCORD_UDP.bin
+fake/flowseal_quic_initial_rutube_ru.bin
+fake/flowseal_quic_initial_www_google_com_2.bin
+fake/flowseal_quic_initial_www_google_com_3.bin
+fake/flowseal_quic_initial_www_google_com.bin
+fake/flowseal_stun.bin
+fake/flowseal_stun2.bin
+fake/flowseal_tls_clienthello_4pda_to.bin
+fake/flowseal_tls_clienthello_sochi_park.bin
+fake/flowseal_tls_clienthello_www_google_com_2.bin
+fake/flowseal_tls_clienthello_www_google_com_3.bin
+fake/flowseal_tls_clienthello_www_google_com.bin
+fake/flowseal_tls_clienthello_www_sferum_ru.bin
 fake/max.bin
 fake/quic_initial_generic.bin
 fake/README.md
@@ -20,8 +33,13 @@ fake/wireguard_initiation.bin
 install.sh
 LICENSE
 lists/zapret-hosts-discord.txt
+lists/zapret-hosts-flowseal-exclude.txt
+lists/zapret-hosts-flowseal-general.txt
+lists/zapret-hosts-flowseal-google.txt
 lists/zapret-hosts-user-exclude.txt
 lists/zapret-hosts-youtube.txt
+lists/zapret-ip-flowseal-exclude.txt
+lua/flowseal-quic-upgrade.lua
 MANIFEST
 modules/autoselect.sh
 modules/blockcheck.sh
@@ -38,6 +56,7 @@ NOTICE
 README.md
 strategies/candidates.sh
 strategies/catalog.sh
+strategies/flowseal.sh
 templates/50-script.sh
 tests/check-blobs.cjs
 tests/fixtures/blocked.html
@@ -46,4 +65,5 @@ tests/run.sh
 tests/test_all_candidates_cdn.sh
 tests/test_cdn_strategies.sh
 tests/test_yt_video.sh
+tools/convert-flowseal.cjs
 zapret2-manager.sh

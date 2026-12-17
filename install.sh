@@ -239,7 +239,7 @@ if [ -f "${SCRIPT_SOURCE_DIR}/zapret2-manager.sh" ]; then
     mkdir -p "${INSTALL_DIR}"
     if [ "${SCRIPT_SOURCE_DIR}" != "${INSTALL_DIR}" ]; then
         rm -rf "${INSTALL_DIR}/core" "${INSTALL_DIR}/modules" "${INSTALL_DIR}/strategies" \
-            "${INSTALL_DIR}/templates" "${INSTALL_DIR}/tests" "${INSTALL_DIR}/test_trap.sh" 2>/dev/null
+            "${INSTALL_DIR}/templates" "${INSTALL_DIR}/lua" "${INSTALL_DIR}/tests" "${INSTALL_DIR}/test_trap.sh" 2>/dev/null
         cp -rf "${SCRIPT_SOURCE_DIR}/"* "${INSTALL_DIR}/"
     fi
 else
@@ -272,7 +272,7 @@ else
 
     mkdir -p "${INSTALL_DIR}"
     rm -rf "${INSTALL_DIR}/core" "${INSTALL_DIR}/modules" "${INSTALL_DIR}/strategies" \
-        "${INSTALL_DIR}/templates" "${INSTALL_DIR}/tests" "${INSTALL_DIR}/test_trap.sh" 2>/dev/null
+        "${INSTALL_DIR}/templates" "${INSTALL_DIR}/lua" "${INSTALL_DIR}/tests" "${INSTALL_DIR}/test_trap.sh" 2>/dev/null
     cp -rf "${EXTRACTED_DIR}/"* "${INSTALL_DIR}/"
 fi
 
@@ -284,6 +284,7 @@ chmod +x "${INSTALL_DIR}/zapret2-manager.sh" 2>/dev/null
 chmod +x "${INSTALL_DIR}/core/"*.sh 2>/dev/null
 chmod +x "${INSTALL_DIR}/modules/"*.sh 2>/dev/null
 chmod +x "${INSTALL_DIR}/strategies/"*.sh 2>/dev/null
+chmod 644 "${INSTALL_DIR}/lua/"*.lua 2>/dev/null
 
 # 9. Создание команд z2m и zsm в /usr/bin
 rm -f "${BIN_LINK_Z2M}" "${BIN_LINK_ZSM}" 2>/dev/null

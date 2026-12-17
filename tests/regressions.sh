@@ -4,6 +4,7 @@
 . "${ROOT}/modules/generator.sh"
 . "${ROOT}/modules/discord_fix.sh"
 . "${ROOT}/modules/dns.sh"
+. "${ROOT}/strategies/flowseal.sh"
 
 fixture() {
     CASE_DIR=$(mktemp -d "${TMP_ROOT}/case.XXXXXX") || exit 1
@@ -794,6 +795,72 @@ autoselect_mixes_youtube() (
     echo "${opt}" | grep -q -- 'discord_ip_discovery'
 )
 check "autoselect splices the best YouTube pair into a general candidate" autoselect_mixes_youtube
+
+# ---------------------------------------------------------------------------
+# Flowseal 2.0 domain-profile pack
+# ---------------------------------------------------------------------------
+
+flowseal_pack_shape() (
+    fixture
+    mkdir -p "${ZAPRET2_FAKE_DIR}" "${ZAPRET2_IPSET_DIR}"
+    cp "${ROOT}/fake/"*.bin "${ZAPRET2_FAKE_DIR}/" || return 1
+    cp "${ROOT}/lists/"*.txt "${ZAPRET2_IPSET_DIR}/" || return 1
+    : > "${ZAPRET2_IPSET_DIR}/zapret-hosts-user.txt"
+    : > "${ZAPRET2_IPSET_DIR}/zapret-hosts-user-exclude.txt"
+    : > "${ZAPRET2_IPSET_DIR}/zapret-ip-exclude.txt"
+    [ "${FLOWSEAL_COUNT}" -eq 24 ] || return 1
+    [ "${FLOWSEAL_VERSION}" = "2.0.0" ] || return 1
+    [ "$(flowseal_get_name 1)" = "general" ] || return 1
+    [ "$(flowseal_get_name 11)" = "general (ALT10)" ] || return 1
+    flowseal_get_opt 0 >/dev/null 2>&1 && return 1
+    flowseal_get_opt 25 >/dev/null 2>&1 && return 1
+
+    local i=0 name opt tok path
+    set -f
+    : > "${CASE_DIR}/ops"
+    while [ "${i}" -lt "${FLOWSEAL_COUNT}" ]; do
+        i=$(( i + 1 ))
+        name=$(flowseal_get_name "${i}") || return 1
+        opt=$(flowseal_get_opt "${i}") || return 1
+        case "${name}" in general*) ;; *) return 1 ;; esac
+        [ -n "${opt}" ] || return 1
+        zapret_opt_is_safe "${opt}" || return 1
+        case "${opt}" in
+            *'%'*|*'--wf-'*|*'--name='*|*'--lua-desync=wssize'*) return 1 ;;
+        esac
+        printf '%s\n' "${opt}" | grep -Eqi '(gamefilter|ipset-all)' && return 1
+        printf '%s\n' "${opt}" | grep -Fq -- "--hostlist=${ZAPRET2_IPSET_DIR}/zapret-hosts-flowseal-general.txt" || return 1
+        printf '%s\n' "${opt}" | grep -Fq -- "--hostlist-exclude=${ZAPRET2_IPSET_DIR}/zapret-hosts-flowseal-exclude.txt" || return 1
+        for tok in ${opt}; do
+            case "${tok}" in
+                --lua-init=@*) path="${tok#--lua-init=@}"; [ -f "${path}" ] || return 1 ;;
+                --blob=*:@*) path="${tok#*:@}"; [ -f "${path}" ] || return 1 ;;
+                --hostlist=*|--hostlist-exclude=*|--ipset-exclude=*)
+                    path="${tok#*=}"; [ -f "${path}" ] || return 1 ;;
+                --ipset=*) return 1 ;;
+            esac
+        done
+        case "${opt}" in
+            *quic_upgrade*) printf '%s\n' "${opt}" | grep -Fq -- '--lua-init=@' || return 1 ;;
+        esac
+        printf '%s\n' "${opt}" | sha256sum >> "${CASE_DIR}/ops"
+    done
+    [ "$(sort -u "${CASE_DIR}/ops" | wc -l | tr -d ' ')" -eq 24 ]
+)
+check "Flowseal 2.0 pack ships 24 unique, cleaned, self-contained options" flowseal_pack_shape
+
+flowseal_pack_apply_roundtrip() (
+    fixture
+    local opt
+    opt=$(flowseal_get_opt 11) || return 1
+    zapret_set_opt "${opt}" || return 1
+    [ "$(zapret_get_opt)" = "${opt}" ] || return 1
+    FAIL_RESTART=1
+    ! zapret_set_opt "--filter-tcp=443 --lua-desync=fake:blob=tls_google" || return 1
+    [ "$(zapret_get_opt)" = "${opt}" ] &&
+        [ "$(cat "${CASE_DIR}/status")" = running ]
+)
+check "Flowseal option applies through the transaction and rolls back on failure" flowseal_pack_apply_roundtrip
 
 # ---------------------------------------------------------------------------
 # VPN (WireGuard) anti-DPI preset
