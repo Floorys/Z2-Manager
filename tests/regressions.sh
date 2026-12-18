@@ -4,6 +4,7 @@
 . "${ROOT}/modules/generator.sh"
 . "${ROOT}/modules/discord_fix.sh"
 . "${ROOT}/modules/dns.sh"
+. "${ROOT}/strategies/flowseal.sh"
 
 fixture() {
     CASE_DIR=$(mktemp -d "${TMP_ROOT}/case.XXXXXX") || exit 1
@@ -166,6 +167,7 @@ check "snapshot restores both UCI and flat config" snapshot_uci_and_flat
 
 selector_fixture() {
     CATALOG_COUNT=1
+    FLOWSEAL_COUNT=0
     catalog_get_name() { echo candidate; }
     catalog_get_opt() { echo candidate; }
     probe_youtube_video() { echo '1 262144 800'; }
@@ -211,7 +213,7 @@ cancel_workflow() (
 )
 for mode in run_strategy_autoselect run_test_youtube_only run_test_discord_only; do
     check "${mode}: signal during first apply rolls back and fails CLI" cancel_workflow "${mode}" 1
-    check "${mode}: signal during final apply rolls back" cancel_workflow "${mode}" 2
+    check "${mode}: signal during final apply rolls back" cancel_workflow "${mode}" 3
 done
 check "generator: signal during first apply rolls back" cancel_workflow run_strategy_generator 1
 check "generator: signal during final apply rolls back" cancel_workflow run_strategy_generator 3
@@ -225,7 +227,7 @@ failed_final_apply() (
     [ "$1" != run_strategy_generator ] || generator_fixture
     ! "$1" >/dev/null 2>&1 && cmp -s "${ZAPRET2_CONFIG}" "${CASE_DIR}/original"
 )
-check "selector final restart failure restores the workflow's original config" failed_final_apply run_strategy_autoselect 2
+check "selector final restart failure restores the workflow's original config" failed_final_apply run_strategy_autoselect 3
 check "generator final restart failure restores the workflow's original config" failed_final_apply run_strategy_generator 3
 
 selector_keeps_baseline() (
@@ -780,20 +782,218 @@ catalog_fragments_capture() (
 )
 check "catalog exposes per-entry fragments for mixing" catalog_fragments_capture
 
-autoselect_mixes_youtube() (
+autoselect_keeps_base_separate_from_youtube_addon() (
     fixture
     mkdir -p "${ZAPRET2_IPSET_DIR}"
     : > "${ZAPRET2_IPSET_DIR}/zapret-hosts-youtube.txt"
-    AUTOSELECT_YT_FRAGS=$(printf '%s\n' 'dcY' '--lua-desync=TESTYT' 'fbY' '--lua-desync=TESTVOICE' '--lua-desync=TESTGV')
-    AUTOSELECT_YT_IDX=99
-    local opt
-    opt=$(autoselect_build_opt 1) || return 1
-    echo "${opt}" | grep -q -- '--lua-desync=TESTYT' || return 1
-    echo "${opt}" | grep -q -- '--lua-desync=TESTGV' || return 1
-    echo "${opt}" | grep -q -- '--hostlist-domains=googlevideo.com' || return 1
-    echo "${opt}" | grep -q -- 'discord_ip_discovery'
+    local base profile combo
+    base=$(catalog_get_opt 1) || return 1
+    [ "$(autoselect_build_opt 1)" = "${base}" ] || return 1
+    profile=$(autoselect_youtube_addon_profile 10) || return 1
+    combo=$(flowseal_compose_opt "${base}" "$(combo_blob_args)" "${profile}") || return 1
+    echo "${combo}" | grep -q -- '--hostlist-domains=googlevideo.com' || return 1
+    echo "${combo}" | grep -q -- '--lua-desync=fake:blob=tls_google' || return 1
+    case "${combo}" in
+        *'--filter-tcp=443 --hostlist-domains=googlevideo.com'*' --new --filter-tcp=80'*) return 0 ;;
+    esac
+    return 1
 )
-check "autoselect splices the best YouTube pair into a general candidate" autoselect_mixes_youtube
+check "autoselect keeps base candidates separate and prepends a Googlevideo add-on" autoselect_keeps_base_separate_from_youtube_addon
+
+autoselect_fast_shortlist_and_domain_report() (
+    fixture
+    local quick="${CASE_DIR}/quick" shortlist="${CASE_DIR}/shortlist" report="${CASE_DIR}/domains" out
+    printf '1|a|1|4|5|3\n2|b|4|4|20|0\n3|c|3|4|15|1\n4|d|2|4|10|2\n' > "${quick}"
+    autoselect_write_shortlist "${quick}" "${shortlist}" 2 || return 1
+    [ "$(tr '\n' ' ' < "${shortlist}")" = '2 3 ' ] || return 1
+    printf 'www.youtube.com 1\nwww.youtube.com 1\ngateway.discord.gg 0\n' > "${report}"
+    out=$(autoselect_print_domain_report "${report}" 'www.youtube.com gateway.discord.gg')
+    echo "${out}" | grep -q 'www.youtube.com.*OK (2/2)' || return 1
+    echo "${out}" | grep -q 'gateway.discord.gg.*Блок (0/1)'
+)
+check "autoselect shortlists by fast score and reports per-domain results" autoselect_fast_shortlist_and_domain_report
+
+autoselect_includes_flowseal() (
+    fixture
+    selector_fixture
+    FLOWSEAL_COUNT=1
+    flowseal_get_name() { echo "test-flowseal"; }
+    flowseal_get_opt() { echo "flowseal-opt"; }
+    probe_host_list() {
+        case "$(zapret_get_opt)" in
+            flowseal-opt) echo '3 3 15 15' ;;
+            original) echo '0 3 0 15' ;;
+            *) echo '1 3 5 15' ;;
+        esac
+    }
+    probe_youtube_video() { echo '1 262144 800'; }
+    run_strategy_autoselect >/dev/null 2>&1 || return 1
+    [ "$(zapret_get_opt)" = "flowseal-opt" ]
+)
+check "autoselect includes Flowseal 2.0 candidates and can select one" autoselect_includes_flowseal
+
+# ---------------------------------------------------------------------------
+# Flowseal 2.0 domain-profile pack
+# ---------------------------------------------------------------------------
+
+flowseal_pack_shape() (
+    fixture
+    mkdir -p "${ZAPRET2_FAKE_DIR}" "${ZAPRET2_IPSET_DIR}"
+    cp "${ROOT}/fake/"*.bin "${ZAPRET2_FAKE_DIR}/" || return 1
+    cp "${ROOT}/lists/"*.txt "${ZAPRET2_IPSET_DIR}/" || return 1
+    : > "${ZAPRET2_IPSET_DIR}/zapret-hosts-user.txt"
+    : > "${ZAPRET2_IPSET_DIR}/zapret-hosts-user-exclude.txt"
+    : > "${ZAPRET2_IPSET_DIR}/zapret-ip-exclude.txt"
+    [ "${FLOWSEAL_COUNT}" -eq 24 ] || return 1
+    [ "${FLOWSEAL_VERSION}" = "2.0.0" ] || return 1
+    [ "$(flowseal_get_name 1)" = "general" ] || return 1
+    [ "$(flowseal_get_name 11)" = "general (ALT10)" ] || return 1
+    flowseal_get_opt 0 >/dev/null 2>&1 && return 1
+    flowseal_get_opt 25 >/dev/null 2>&1 && return 1
+
+    local i=0 name opt tok path
+    set -f
+    : > "${CASE_DIR}/ops"
+    while [ "${i}" -lt "${FLOWSEAL_COUNT}" ]; do
+        i=$(( i + 1 ))
+        name=$(flowseal_get_name "${i}") || return 1
+        opt=$(flowseal_get_opt "${i}") || return 1
+        case "${name}" in general*) ;; *) return 1 ;; esac
+        [ -n "${opt}" ] || return 1
+        zapret_opt_is_safe "${opt}" || return 1
+        case "${opt}" in
+            *'%'*|*'--wf-'*|*'--name='*|*'--lua-desync=wssize'*) return 1 ;;
+        esac
+        printf '%s\n' "${opt}" | grep -Fq -- "--hostlist=${ZAPRET2_IPSET_DIR}/zapret-hosts-flowseal-general.txt" || return 1
+        printf '%s\n' "${opt}" | grep -Fq -- "--hostlist-exclude=${ZAPRET2_IPSET_DIR}/zapret-hosts-flowseal-exclude.txt" || return 1
+        printf '%s\n' "${opt}" | grep -Fq -- "--ipset=${ZAPRET2_IPSET_DIR}/zapret-ipflowseal-all.txt" || return 1
+        printf '%s\n' "${opt}" | grep -Fq -- '--filter-tcp=12 ' || return 1
+        for tok in ${opt}; do
+            case "${tok}" in
+                --lua-init=@*) path="${tok#--lua-init=@}"; [ -f "${path}" ] || return 1 ;;
+                --blob=*:@*) path="${tok#*:@}"; [ -f "${path}" ] || return 1 ;;
+                --hostlist=*|--hostlist-exclude=*|--ipset=*|--ipset-exclude=*)
+                    path="${tok#*=}"; [ -f "${path}" ] || return 1 ;;
+            esac
+        done
+        case "${opt}" in
+            *quic_upgrade*) printf '%s\n' "${opt}" | grep -Fq -- '--lua-init=@' || return 1 ;;
+        esac
+        printf '%s\n' "${opt}" | sha256sum >> "${CASE_DIR}/ops"
+    done
+    [ "$(sort -u "${CASE_DIR}/ops" | wc -l | tr -d ' ')" -eq 24 ]
+)
+check "Flowseal 2.0 pack ships 24 unique, cleaned, self-contained options" flowseal_pack_shape
+
+flowseal_pack_apply_roundtrip() (
+    fixture
+    local opt
+    opt=$(flowseal_get_opt 11) || return 1
+    zapret_set_opt "${opt}" || return 1
+    [ "$(zapret_get_opt)" = "${opt}" ] || return 1
+    FAIL_RESTART=1
+    ! zapret_set_opt "--filter-tcp=443 --lua-desync=fake:blob=tls_google" || return 1
+    [ "$(zapret_get_opt)" = "${opt}" ] &&
+        [ "$(cat "${CASE_DIR}/status")" = running ]
+)
+check "Flowseal option applies through the transaction and rolls back on failure" flowseal_pack_apply_roundtrip
+
+flowseal_gamefilter_modes() (
+    fixture
+    local opt tcp udp all
+    opt=$(flowseal_get_opt 6) || return 1
+    tcp=$(flowseal_patch_gamefilter_opt "${opt}" tcp) || return 1
+    udp=$(flowseal_patch_gamefilter_opt "${opt}" udp) || return 1
+    all=$(flowseal_patch_gamefilter_opt "${opt}" all) || return 1
+    printf '%s\n' "${tcp}" | grep -Fq -- '--filter-tcp=1024-65535' || return 1
+    printf '%s\n' "${tcp}" | grep -Fq -- '--filter-udp=12 ' || return 1
+    printf '%s\n' "${udp}" | grep -Fq -- '--filter-tcp=12 ' || return 1
+    printf '%s\n' "${udp}" | grep -Fq -- '--filter-udp=1024-65535' || return 1
+    printf '%s\n' "${all}" | grep -Fq -- '--filter-tcp=1024-65535' || return 1
+    printf '%s\n' "${all}" | grep -Fq -- '--filter-udp=1024-65535'
+)
+check "Flowseal GameFilter modes update only the matching IP profiles" flowseal_gamefilter_modes
+
+flowseal_gamefilter_saved_mode_expands_profile() (
+    fixture
+    local state opt
+    state=$(flowseal_gamefilter_state_file)
+    printf 'tcp|80,443|443|80,443,1024-65535|443|0\n' > "${state}" || return 1
+    opt=$(flowseal_get_opt 6) || return 1
+    printf '%s\n' "${opt}" | grep -Fq -- "--filter-tcp=1024-65535 --ipset=${ZAPRET2_IPSET_DIR}/zapret-ipflowseal-all.txt" || return 1
+    printf '%s\n' "${opt}" | grep -Fq -- "--filter-udp=12 --ipset=${ZAPRET2_IPSET_DIR}/zapret-ipflowseal-all.txt"
+)
+check "Flowseal reads saved GameFilter mode when expanding profiles" flowseal_gamefilter_saved_mode_expands_profile
+
+flowseal_gamefilter_transaction() (
+    fixture
+    mkdir -p "${ZAPRET2_FAKE_DIR}" "${ZAPRET2_IPSET_DIR}"
+    cp "${ROOT}/fake/"*.bin "${ZAPRET2_FAKE_DIR}/" || return 1
+    cp "${ROOT}/lists/"*.txt "${ZAPRET2_IPSET_DIR}/" || return 1
+    DEFAULT_PORTS_TCP='80,443'
+    DEFAULT_PORTS_UDP='443'
+    local opt state original
+    opt=$(flowseal_get_opt 6) || return 1
+    zapret_set_opt "${opt}" "" || return 1
+    original="${CASE_DIR}/flowseal-original"
+    cp "${ZAPRET2_CONFIG}" "${original}" || return 1
+    state=$(flowseal_gamefilter_state_file)
+    FAIL_RESTART=1
+    ! flowseal_apply_gamefilter_mode tcp || return 1
+    [ ! -f "${state}" ] && cmp -s "${ZAPRET2_CONFIG}" "${original}" || return 1
+    FAIL_RESTART=0
+    flowseal_apply_gamefilter_mode tcp || return 1
+    [ "$(flowseal_gamefilter_mode)" = tcp ] || return 1
+    printf '%s\n' "$(zapret_get_opt)" | grep -Fq -- '--filter-tcp=1024-65535' || return 1
+    [ "$(zapret_get_ports_tcp)" = '80,443,1024-65535' ] || return 1
+    flowseal_apply_gamefilter_mode off || return 1
+    [ "$(flowseal_gamefilter_mode)" = off ] &&
+        [ "$(zapret_get_ports_tcp)" = '80,443' ] &&
+        [ "$(zapret_get_ports_udp)" = '443' ] &&
+        [ ! -f "${ZAPRET2_DIR}/.z2m-ports-manual" ]
+)
+check "Flowseal GameFilter adds required capture ports and restores originals transactionally" flowseal_gamefilter_transaction
+
+flowseal_gamefilter_keeps_manual_ports() (
+    fixture
+    mkdir -p "${ZAPRET2_FAKE_DIR}" "${ZAPRET2_IPSET_DIR}"
+    cp "${ROOT}/fake/"*.bin "${ZAPRET2_FAKE_DIR}/" || return 1
+    cp "${ROOT}/lists/"*.txt "${ZAPRET2_IPSET_DIR}/" || return 1
+    local opt
+    opt=$(flowseal_get_opt 6) || return 1
+    zapret_set_opt "${opt}" "" || return 1
+    flowseal_apply_gamefilter_mode tcp || return 1
+    zapret_set_ports_raw '80,443,5555' '443,9000' || return 1
+    flowseal_apply_gamefilter_mode off || return 1
+    [ "$(zapret_get_ports_tcp)" = '80,443,5555' ] &&
+        [ "$(zapret_get_ports_udp)" = '443,9000' ] &&
+        [ -f "${ZAPRET2_DIR}/.z2m-ports-manual" ]
+)
+check "GameFilter disable preserves port changes made manually while active" flowseal_gamefilter_keeps_manual_ports
+
+flowseal_ws_apply_remove_rollback() (
+    fixture
+    mkdir -p "${ZAPRET2_FAKE_DIR}" "${ZAPRET2_IPSET_DIR}"
+    cp "${ROOT}/fake/"*.bin "${ZAPRET2_FAKE_DIR}/" || return 1
+    cp "${ROOT}/lists/"*.txt "${ZAPRET2_IPSET_DIR}/" || return 1
+    local base opt
+    base=$(flowseal_get_opt 1) || return 1
+    zapret_set_opt "${base}" "" || return 1
+    flowseal_apply_ws_mode ws-disorder || return 1
+    opt=$(zapret_get_opt)
+    printf '%s\n' "${opt}" | grep -Fq -- '--lua-desync=wssize_first_retry' || return 1
+    printf '%s\n' "${opt}" | grep -Fq -- '--filter-tcp=443 --hostlist-domains=googlevideo.com' || return 1
+    [ "$(zapret_get_ports_tcp_keepalive)" = 443 ] || return 1
+    FAIL_RESTART=1
+    ! flowseal_apply_ws_mode off || return 1
+    [ "$(zapret_get_ports_tcp_keepalive)" = 443 ] || return 1
+    printf '%s\n' "$(zapret_get_opt)" | grep -Fq -- '--lua-desync=wssize_first_retry' || return 1
+    FAIL_RESTART=0
+    flowseal_apply_ws_mode off || return 1
+    ! flowseal_opt_uses_ws_keepalive "$(zapret_get_opt)" || return 1
+    [ -z "$(zapret_get_ports_tcp_keepalive)" ]
+)
+check "YouTube WS prepends its profile, sets keepalive and rolls back on disable failure" flowseal_ws_apply_remove_rollback
 
 # ---------------------------------------------------------------------------
 # VPN (WireGuard) anti-DPI preset

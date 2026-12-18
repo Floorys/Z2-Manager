@@ -240,6 +240,7 @@ probe_hosts_map() {
             passed=0
             [ "$(cat "${dir}/${i}" 2>/dev/null)" = "1" ] && passed=1
             echo "${h} ${passed}"
+            [ -z "${PROBE_MAP_LOG:-}" ] || printf '%s %s\n' "${h}" "${passed}" >> "${PROBE_MAP_LOG}"
         done
         rm -rf "${dir}"
     else
@@ -251,6 +252,7 @@ probe_hosts_map() {
                 probe_http_reach "${h}" "${timeout}" && passed=1
             fi
             echo "${h} ${passed}"
+            [ -z "${PROBE_MAP_LOG:-}" ] || printf '%s %s\n' "${h}" "${passed}" >> "${PROBE_MAP_LOG}"
         done
     fi
     return 0

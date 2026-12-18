@@ -95,3 +95,17 @@ assert.deepEqual(quicFiles, ['quic_initial_generic.bin'], 'one honestly labeled 
 const quic = fs.readFileSync(path.join(dir, quicFiles[0]));
 assert.ok(quic.length >= 1200 && (quic[0] & 0xc0) === 0xc0, 'QUIC long-header Initial');
 console.log('ok - one generic QUIC Initial, no fictitious domain variants');
+
+const flowsealFiles = fs.readdirSync(dir).filter(f => f.startsWith('flowseal_'));
+assert.equal(flowsealFiles.length, 15, 'Flowseal 2.0 pack blobs');
+for (const name of flowsealFiles) {
+  const b = fs.readFileSync(path.join(dir, name));
+  assert.ok(b.length > 0, `${name}: non-empty`);
+  if (name.startsWith('flowseal_tls_clienthello_')) {
+    assert.ok(parseTls(b).host, `${name}: valid TLS ClientHello with SNI`);
+  }
+  if (name.startsWith('flowseal_quic_initial_')) {
+    assert.ok(b.length >= 1200 && (b[0] & 0xc0) === 0xc0, `${name}: QUIC Initial long header`);
+  }
+}
+console.log('ok - Flowseal 2.0 blobs are present and well-formed');

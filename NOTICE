@@ -25,3 +25,15 @@ This project includes algorithms, strategies, and components from the following 
    Repository: https://github.com/bol-van/zapret2
    License: MIT License
    Copyright (c) 2018-2026 bol-van
+
+4. Flowseal/zapret-discord-youtube
+   Repository: https://github.com/Flowseal/zapret-discord-youtube
+   License: MIT License
+   Copyright (c) 2016-2026 bol-van
+   Copyright (c) 2024-2026 Flowseal
+
+   The Flowseal 2.0 preset pack is a converted subset of the strategies in
+    that repository. The original `lua/quic-upgrade.lua`, `lua/wssize-compensate.lua`
+    and `lua/wssize-retry.lua` helpers, selected fake payloads and hostlists are
+    redistributed unchanged (the blobs use a `flowseal_` filename prefix). See
+    LICENSE.txt in the Flowseal repository for the full MIT license text.

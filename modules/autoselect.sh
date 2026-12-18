@@ -7,6 +7,8 @@
 . "${Z2M_DIR}/core/probe.sh"
 . "${Z2M_DIR}/core/zapret_service.sh"
 . "${Z2M_DIR}/strategies/catalog.sh"
+. "${Z2M_DIR}/strategies/flowseal.sh"
+. "${Z2M_DIR}/modules/flowseal_extra.sh"
 
 run_strategy_autoselect() {
     z2m_run_guarded catalog_autoselect "${ALL_PROBE_HOSTS}" "Автоподбор из каталога"
@@ -26,6 +28,17 @@ catalog_has_video() {
         *youtube*|*googlevideo*) return 0 ;;
     esac
     return 1
+}
+
+# Candidate numbering: 1..CATALOG_COUNT are the regular catalog, the following
+# numbers are the Flowseal 2.0 domain-profile pack.
+autoselect_candidate_name() {
+    local idx="$1"
+    if [ "${idx}" -gt "${CATALOG_COUNT}" ]; then
+        printf 'Flowseal 2.0 — %s [экспериментально]' "$(flowseal_get_name "$(( idx - CATALOG_COUNT ))")"
+    else
+        catalog_get_name "${idx}"
+    fi
 }
 
 # Sum the two repeats, avoiding integer-average ties and false perfect results.
@@ -74,58 +87,156 @@ catalog_measure() {
         }'
 }
 
-# The best YouTube/googlevideo pair found in the pre-pass (raw fragments).
-AUTOSELECT_YT_FRAGS=""
-AUTOSELECT_YT_IDX=0
-
-# Build the opt for a catalog entry, swapping in the selected YouTube pair.
+# Build a catalog or Flowseal base option. YouTube add-ons are selected only
+# after this base has won the full-host screening.
 autoselect_build_opt() {
-    local idx="$1" frag dc yt fb voice gv
-    if [ -z "${AUTOSELECT_YT_FRAGS}" ]; then
-        catalog_get_opt "${idx}"
+    local idx="$1"
+    if [ "${idx}" -gt "${CATALOG_COUNT}" ]; then
+        flowseal_get_opt "$(( idx - CATALOG_COUNT ))"
         return $?
     fi
-    frag=$(catalog_get_fragments "${idx}")
-    if [ -z "${frag}" ]; then
-        catalog_get_opt "${idx}"
-        return $?
-    fi
-    dc=$(printf '%s\n' "${frag}" | sed -n 1p)
-    fb=$(printf '%s\n' "${frag}" | sed -n 3p)
-    voice=$(printf '%s\n' "${frag}" | sed -n 4p)
-    yt=$(printf '%s\n' "${AUTOSELECT_YT_FRAGS}" | sed -n 2p)
-    gv=$(printf '%s\n' "${AUTOSELECT_YT_FRAGS}" | sed -n 5p)
-    combo_build_args "${dc}" "${yt}" "${fb}" "${voice}" "${gv}"
+    catalog_get_opt "${idx}"
 }
 
-# Pre-pass: test the YouTube pack on the YouTube suite and keep the fragments
-# of the winner. The general sweep then puts this pair into every combo, so the
-# best Discord/fallback is combined with the best YouTube part instead of
-# inheriting whatever YouTube profile a combo happened to carry.
-autoselect_pick_youtube() {
-    local i=10 best=-1 best_score=0 res score opt
-    tui_info "Выбираю лучшую YouTube-связку (страница + googlevideo)..."
-    while [ "${i}" -le "${CATALOG_COUNT}" ]; do
-        opt=$(catalog_get_opt "${i}")
-        if [ -n "${opt}" ] && zapret_set_opt "${opt}" >/dev/null 2>&1; then
-            res=$(catalog_measure "${YOUTUBE_PROBE_HOSTS}")
-            score=$(echo "${res}" | awk '{print $3 + 0}')
-            if [ "${score}" -gt "${best_score}" ]; then
-                best_score="${score}"
-                best="${i}"
-            fi
-            printf "\r\033[K%b[..] YouTube-часть: %s (%s очков)%b" \
-                "${YELLOW}" "$(catalog_get_name "${i}")" "${score}" "${NC}"
+autoselect_fast_hosts() {
+    local hosts="$1" out="" h count=0
+    case " ${hosts} " in
+        *www.youtube.com*|*googlevideo*) out="www.youtube.com youtubei.googleapis.com" ;;
+    esac
+    case " ${hosts} " in
+        *discord.com*|*gateway.discord.gg*)
+            out="${out}${out:+ }discord.com gateway.discord.gg"
+            ;;
+    esac
+    if [ -z "${out}" ]; then
+        for h in ${hosts}; do
+            out="${out}${out:+ }${h}"
+            count=$((count + 1))
+            [ "${count}" -lt 4 ] || break
+        done
+    fi
+    printf '%s\n' "${out}"
+}
+
+autoselect_fast_measure() {
+    probe_hosts_map "$1" "${Z2M_PROBE_TIMEOUT:-2}" | awk '
+        { total++; if ($2 == 1) ok++ }
+        END { print ok + 0, total + 0, (ok + 0) * 5 }
+    '
+}
+
+autoselect_write_shortlist() {
+    local quick_file="$1" shortlist_file="$2" max="$3"
+    LC_ALL=C sort -t '|' -k5,5nr -k6,6n -k1,1n "${quick_file}" |
+        awk -F'|' -v max="${max}" 'NR <= max { print $1 }' > "${shortlist_file}"
+}
+
+autoselect_print_domain_report() {
+    local file="$1" hosts="$2" h stats ok total verdict
+    [ -s "${file}" ] || { tui_warn "Отчёт по доменам недоступен."; return 0; }
+    echo ""
+    tui_header "Результат по доменам"
+    for h in ${hosts}; do
+        stats=$(awk -v host="${h}" '$1 == host { total++; if ($2 == 1) ok++ } END { print ok + 0, total + 0 }' "${file}")
+        ok=$(echo "${stats}" | awk '{print $1 + 0}')
+        total=$(echo "${stats}" | awk '{print $2 + 0}')
+        if [ "${total}" -eq 0 ]; then verdict="не проверен"
+        elif [ "${ok}" -eq "${total}" ]; then verdict="OK (${ok}/${total})"
+        elif [ "${ok}" -eq 0 ]; then verdict="Блок (${ok}/${total})"
+        else verdict="Нестабильно (${ok}/${total})"
         fi
-        i=$((i + 1))
+        printf '  %-32s — %s\n' "${h}" "${verdict}"
     done
-    printf "\r\033[K"
-    if [ "${best}" -gt 0 ] && [ "${best_score}" -gt 0 ]; then
-        AUTOSELECT_YT_IDX="${best}"
-        AUTOSELECT_YT_FRAGS=$(catalog_get_fragments "${best}")
-        tui_success "YouTube-часть: #${best} «$(catalog_get_name "${best}")» (${best_score} очков) будет подставлена во все комбинации."
+}
+
+autoselect_youtube_addon_profile() {
+    local idx="$1" frag
+    frag=$(catalog_get_fragments "${idx}") || return 1
+    frag=$(printf '%s\n' "${frag}" | sed -n '5p')
+    [ -n "${frag}" ] || return 1
+    printf '%s\n' "--filter-tcp=443 --hostlist-domains=googlevideo.com --payload=tls_client_hello ${frag}"
+}
+
+autoselect_pick_youtube_addon() {
+    local base_opt="$1" hosts="$2" base_video base_ok base_kbps best_ok best_kbps
+    local try_ws=0 tested=0 answer profile globals opt video vok kbps i mode name best_opt="$1" best_name="без блока"
+    catalog_has_video "${hosts}" || return 0
+
+    if [ "${Z2M_NONINTERACTIVE:-0}" != 1 ]; then
+        answer=$(tui_prompt "Проверить три YouTube WS режима? Они включают TCP keepalive на 443 и могут нагрузить роутер [y/N]" "N")
+        case "${answer}" in y|Y|yes|YES) try_ws=1 ;; esac
+    fi
+    base_video=$(probe_youtube_video)
+    base_ok=$(echo "${base_video}" | awk '{print $1 + 0}')
+    base_kbps=$(echo "${base_video}" | awk '{print $3 + 0}')
+    best_ok="${base_ok}"; best_kbps="${base_kbps}"
+    tui_info "Базовая YouTube-проверка: ${base_kbps} КБ/с; выбираю отдельный Googlevideo профиль только при необходимости."
+
+    if [ "${base_ok}" -ne 1 ]; then
+        tui_info "Проверяю 8 отдельных Googlevideo-профилей после выбора базовой стратегии..."
+        i=10
+        while [ "${i}" -le 17 ]; do
+            profile=$(autoselect_youtube_addon_profile "${i}") || { i=$((i + 1)); continue; }
+            globals=$(combo_blob_args) || return 1
+            opt=$(flowseal_compose_opt "${base_opt}" "${globals}" "${profile}") || { i=$((i + 1)); continue; }
+            name="Googlevideo: $(catalog_get_name "${i}")"
+            if zapret_set_opt "${opt}" "$(flowseal_keepalive_for_opt "${opt}")" >/dev/null 2>&1; then
+                tested=1
+                video=$(probe_youtube_video)
+                vok=$(echo "${video}" | awk '{print $1 + 0}')
+                kbps=$(echo "${video}" | awk '{print $3 + 0}')
+                printf '  %-50s — %s КБ/с%s\n' "${name}" "${kbps}" "$([ "${vok}" -eq 1 ] && echo ' (видео OK)' || echo '')"
+                if [ "${vok}" -gt "${best_ok}" ] || {
+                    [ "${vok}" -eq "${best_ok}" ] && [ "${kbps}" -gt "${best_kbps}" ];
+                }; then
+                    best_ok="${vok}"; best_kbps="${kbps}"; best_opt="${opt}"; best_name="${name}"
+                fi
+            else
+                printf '  %-50s — не применился\n' "${name}"
+            fi
+            i=$((i + 1))
+        done
+    fi
+
+    if [ "${try_ws}" -eq 1 ]; then
+        flowseal_ws_ready || {
+            tui_warn "Lua-модули YouTube WS недоступны; эти режимы пропускаю."
+            try_ws=0
+        }
+    fi
+    if [ "${try_ws}" -eq 1 ]; then
+        tui_warn "Тестирую YouTube WS с NFQWS2_PORTS_TCP_KEEPALIVE=443; на слабом роутере возможен рост нагрузки."
+        for mode in ws-fake ws-disorder ws-disorder2; do
+            profile=$(flowseal_ws_profile "${mode}") || continue
+            globals=$(flowseal_ws_globals "${mode}") || continue
+            opt=$(flowseal_compose_opt "${base_opt}" "${globals}" "${profile}") || continue
+            if zapret_set_opt "${opt}" 443 >/dev/null 2>&1; then
+                tested=1
+                video=$(probe_youtube_video)
+                vok=$(echo "${video}" | awk '{print $1 + 0}')
+                kbps=$(echo "${video}" | awk '{print $3 + 0}')
+                name="YouTube WS: $(flowseal_ws_mode_label "${mode}")"
+                printf '  %-50s — %s КБ/с%s\n' "${name}" "${kbps}" "$([ "${vok}" -eq 1 ] && echo ' (видео OK)' || echo '')"
+                if [ "${vok}" -gt "${best_ok}" ] || {
+                    [ "${vok}" -eq "${best_ok}" ] && [ "${kbps}" -gt "${best_kbps}" ];
+                }; then
+                    best_ok="${vok}"; best_kbps="${kbps}"; best_opt="${opt}"; best_name="${name}"
+                fi
+            else
+                printf '  %-50s — не применился\n' "YouTube WS: $(flowseal_ws_mode_label "${mode}")"
+            fi
+        done
+    fi
+
+    if [ "${best_opt}" != "${base_opt}" ]; then
+        [ "$(zapret_get_opt)" = "${best_opt}" ] ||
+            zapret_set_opt "${best_opt}" "$(flowseal_keepalive_for_opt "${best_opt}")" || return 1
+        tui_success "YouTube-блок: ${best_name} (${best_kbps} КБ/с)."
     else
-        tui_warn "YouTube-связку выбрать не удалось — каждая комбинация останется со своей."
+        if [ "${tested}" -eq 1 ] && [ "$(zapret_get_opt)" != "${base_opt}" ]; then
+            zapret_set_opt "${base_opt}" "$(flowseal_keepalive_for_opt "${base_opt}")" || return 1
+        fi
+        tui_info "Отдельный YouTube-блок не улучшил результат; оставлена базовая стратегия."
     fi
 }
 
@@ -147,7 +258,7 @@ catalog_autoselect() {
     zapret_sync_hostlists 0 || { tui_error "Не удалось синхронизировать списки хостов!"; tui_pause; return 1; }
 
     local baseline result base_ok base_total base_score base_fail base_vok base_vkbps
-    tui_info "Проверка вашей текущей стратегии (2 повтора)..."
+    tui_info "Проверка текущей конфигурации (2 повтора)..."
     if catalog_has_video "${hosts}"; then
         tui_info "YouTube: дополнительно качается реальный поток видео (${Z2M_VIDEO_BYTES} байт, порог ${Z2M_VIDEO_MIN_KBPS} КБ/с)."
     fi
@@ -158,7 +269,10 @@ catalog_autoselect() {
     base_fail=$(echo "${baseline}" | awk '{print ($2 - $1) + 0}')
     base_vok=$(echo "${baseline}" | awk '{print $5 + 0}')
     base_vkbps=$(echo "${baseline}" | awk '{print $6 + 0}')
+    local total_candidates=$(( CATALOG_COUNT + ${FLOWSEAL_COUNT:-0} ))
     tui_info "Текущая стратегия: доступно ${base_ok}/${base_total} (ошибок: ${base_fail})"
+    [ "${FLOWSEAL_COUNT:-0}" -eq 0 ] ||
+        tui_info "В переборе ${total_candidates} стратегий: каталог (${CATALOG_COUNT}) + Flowseal 2.0 (${FLOWSEAL_COUNT})."
     if catalog_has_video "${hosts}"; then
         if [ "${base_vok}" -eq 1 ]; then
             tui_success "Видео YouTube: поток идёт (${base_vkbps} КБ/с)."
@@ -166,34 +280,75 @@ catalog_autoselect() {
             tui_warn "Видео YouTube: поток НЕ идёт (${base_vkbps} КБ/с) — открывается только сайт."
         fi
     fi
-    # General selection: when the suite covers both Discord and YouTube, pick
-    # the best YouTube pair first and splice it into every candidate below.
-    AUTOSELECT_YT_FRAGS=""
-    AUTOSELECT_YT_IDX=0
-    case " ${hosts} " in
-        *discord*)
-            catalog_has_video "${hosts}" && autoselect_pick_youtube
-            ;;
-    esac
-    tui_print_result_table_header
+    local fast_hosts quick_file shortlist_file res_file map_dir
+    fast_hosts=$(autoselect_fast_hosts "${hosts}")
+    quick_file="${Z2M_TMP}/quick-results.$$"
+    shortlist_file="${Z2M_TMP}/shortlist.$$"
+    res_file="${Z2M_TMP}/results.$$"
+    map_dir="${Z2M_TMP}/domains.$$"
+    mkdir -p "${map_dir}" || return 1
+    : > "${quick_file}"; : > "${res_file}"
+    tui_info "Быстрый проход: ${fast_hosts}. Повторные проверки и видео — только у четырёх лидеров."
 
-    local best_idx=0 best_score=-1 best_fail=999 best_ok=0 best_total=0 i=1
-    local name opt ok total score maximum fail apply_failed=0
-    local res_file="${Z2M_TMP}/results.$$"
-    : > "${res_file}" 2>/dev/null
-
-    while [ "${i}" -le "${CATALOG_COUNT}" ]; do
-        name=$(catalog_get_name "${i}")
+    local i=1 name opt quick fast_ok fast_total fast_score fast_fail apply_failed=0
+    while [ "${i}" -le "${total_candidates}" ]; do
+        name=$(autoselect_candidate_name "${i}")
         opt=$(autoselect_build_opt "${i}")
-        printf "\r\033[K%b[..] Тест: %s [%s/%s]%b" "${YELLOW}" "${name}" "${i}" "${CATALOG_COUNT}" "${NC}"
-        if [ -z "${opt}" ] || ! zapret_set_opt "${opt}"; then
+        printf "\r\033[K%b[..] Быстрый тест: %s [%s/%s]%b" "${YELLOW}" "${name}" "${i}" "${total_candidates}" "${NC}"
+        if [ -z "${opt}" ] || ! zapret_set_opt "${opt}" "$(flowseal_keepalive_for_opt "${opt}")"; then
             printf "\r\033[K"
             tui_warn "${name}: не удалось применить; предыдущая конфигурация восстановлена."
             apply_failed=$((apply_failed + 1))
             i=$((i + 1))
             continue
         fi
+        quick=$(autoselect_fast_measure "${fast_hosts}")
+        fast_ok=$(echo "${quick}" | awk '{print $1 + 0}')
+        fast_total=$(echo "${quick}" | awk '{print $2 + 0}')
+        fast_score=$(echo "${quick}" | awk '{print $3 + 0}')
+        fast_fail=$((fast_total - fast_ok))
+        printf '%s|%s|%s|%s|%s|%s\n' \
+            "${i}" "${name}" "${fast_ok}" "${fast_total}" "${fast_score}" "${fast_fail}" >> "${quick_file}"
+        printf "\r\033[K%b[..] Быстрый проход: %s [%s/%s] доступно%b" \
+            "${YELLOW}" "${name}" "${fast_ok}" "${fast_total}" "${NC}"
+        i=$((i + 1))
+    done
+    if [ "${apply_failed}" -gt 0 ]; then
+        tui_warn "${apply_failed} стратегий не применились (nfqws2 не запустился). Причина: logread | grep nfqws"
+    fi
+    printf "\r\033[K"
+    [ -s "${quick_file}" ] || {
+        tui_error "Ни одна стратегия не применилась. Возвращаем исходную конфигурацию."
+        tui_pause
+        return 1
+    }
+
+    local shortlist_size=4 candidate_count
+    candidate_count=$(wc -l < "${quick_file}" | tr -d ' ')
+    [ "${candidate_count}" -le "${shortlist_size}" ] || candidate_count="${shortlist_size}"
+    autoselect_write_shortlist "${quick_file}" "${shortlist_file}" "${candidate_count}"
+    tui_print_result_table_header
+
+    local best_idx=0 best_score=-1 best_fail=999 best_ok=0 best_total=0
+    local score maximum fail map_file saved_map_log="${PROBE_MAP_LOG:-}"
+    while IFS= read -r i; do
+        [ -n "${i}" ] || continue
+        name=$(autoselect_candidate_name "${i}")
+        opt=$(autoselect_build_opt "${i}")
+        printf "\r\033[K%b[..] Точная проверка: %s%b" "${YELLOW}" "${name}" "${NC}"
+        if [ -z "${opt}" ] || ! zapret_set_opt "${opt}" "$(flowseal_keepalive_for_opt "${opt}")"; then
+            printf "\r\033[K"
+            tui_warn "${name}: не удалось применить; предыдущая конфигурация восстановлена."
+            apply_failed=$((apply_failed + 1))
+            continue
+        fi
+        map_file="${map_dir}/${i}.log"
+        : > "${map_file}"
+        PROBE_MAP_LOG="${map_file}"; export PROBE_MAP_LOG
         result=$(catalog_measure "${hosts}")
+        if [ -n "${saved_map_log}" ]; then PROBE_MAP_LOG="${saved_map_log}"; export PROBE_MAP_LOG
+        else unset PROBE_MAP_LOG
+        fi
         ok=$(echo "${result}" | awk '{print $1 + 0}')
         total=$(echo "${result}" | awk '{print $2 + 0}')
         score=$(echo "${result}" | awk '{print $3 + 0}')
@@ -208,17 +363,12 @@ catalog_autoselect() {
             best_idx="${i}"; best_score="${score}"; best_fail="${fail}"
             best_ok="${ok}"; best_total="${total}"
         fi
-        if [ "${maximum}" -gt 0 ] && [ "${score}" -eq "${maximum}" ] && [ "${fail}" -eq 0 ]; then
-            if [ "${Z2M_EARLY_EXIT:-0}" = "1" ] || [ "${Z2M_NONINTERACTIVE:-0}" = "1" ]; then
-                tui_success "Найдена оптимальная стратегия (${name}) с результатом 100%!"
-                break
-            fi
+        if [ "${maximum}" -gt 0 ] && [ "${score}" -eq "${maximum}" ] && [ "${fail}" -eq 0 ] &&
+           { [ "${Z2M_EARLY_EXIT:-0}" = "1" ] || [ "${Z2M_NONINTERACTIVE:-0}" = "1" ]; }; then
+            tui_success "Найдена оптимальная стратегия (${name}) с результатом 100%!"
+            break
         fi
-        i=$((i + 1))
-    done
-    if [ "${apply_failed}" -gt 0 ]; then
-        tui_warn "${apply_failed} стратегий не применились (nfqws2 не запустился). Причина: logread | grep nfqws"
-    fi
+    done < "${shortlist_file}"
     if [ "${best_score}" -le 0 ]; then
         rm -f "${res_file}" 2>/dev/null
         tui_error "Ни одна стратегия не прошла проверки. Возвращаем исходную конфигурацию."
@@ -227,9 +377,10 @@ catalog_autoselect() {
     fi
 
     local best_name
-    best_name=$(catalog_get_name "${best_idx}")
+    best_name=$(autoselect_candidate_name "${best_idx}")
     echo ""
-    tui_success "Лучший результат в каталоге: #${best_idx} «${best_name}» (${best_ok}/${best_total}, ошибок: ${best_fail})."
+    tui_success "Лучший результат: #${best_idx} «${best_name}» (${best_ok}/${best_total}, ошибок: ${best_fail})."
+    autoselect_print_domain_report "${map_dir}/${best_idx}.log" "${hosts}"
 
     # Equal results also retain the user's configuration by default.
     if [ "${best_score}" -lt "${base_score}" ] || {
@@ -237,7 +388,7 @@ catalog_autoselect() {
     }; then
         tui_warn "Ваша текущая стратегия уже даёт ${base_ok}/${base_total} (ошибок: ${base_fail}) — замена не даст улучшения."
         local answer
-        answer=$(tui_prompt "Всё равно выбрать и применить стратегию из каталога? [y/N]" "N")
+        answer=$(tui_prompt "Всё равно выбрать и применить лучшую из перебранных? [y/N]" "N")
         case "${answer}" in
             y|Y|yes|YES) ;;
             *)
@@ -277,8 +428,8 @@ catalog_autoselect() {
                 chosen_idx="${best_idx}"
                 ;;
             *)
-                if [ "${user_pick}" -ge 1 ] && [ "${user_pick}" -le "${CATALOG_COUNT}" ] &&
-                   grep -q "^${user_pick}[|]" "${res_file}"; then
+                if [ "${user_pick}" -ge 1 ] && [ "${user_pick}" -le "${total_candidates}" ] &&
+                    grep -q "^${user_pick}[|]" "${res_file}"; then
                     chosen_idx="${user_pick}"
                 else
                     tui_warn "Стратегия #${user_pick} не тестировалась. Применяется рекомендованная (${best_idx})."
@@ -290,12 +441,17 @@ catalog_autoselect() {
     rm -f "${res_file}" 2>/dev/null
 
     opt=$(autoselect_build_opt "${chosen_idx}")
-    zapret_set_opt "${opt}" || return 1
-    z2m_transaction_commit
-    tui_success "Применена стратегия: $(catalog_get_name "${chosen_idx}")"
-    if [ "${AUTOSELECT_YT_IDX:-0}" -gt 0 ]; then
-        tui_info "YouTube-часть взята из #${AUTOSELECT_YT_IDX} «$(catalog_get_name "${AUTOSELECT_YT_IDX}")»."
+    zapret_set_opt "${opt}" "$(flowseal_keepalive_for_opt "${opt}")" || return 1
+    tui_success "Применена базовая стратегия: $(autoselect_candidate_name "${chosen_idx}")"
+    autoselect_pick_youtube_addon "${opt}" "${hosts}" || return 1
+    local final_map_file="${map_dir}/final.log" saved_map_log="${PROBE_MAP_LOG:-}" final_map
+    : > "${final_map_file}"
+    PROBE_MAP_LOG="${final_map_file}"; export PROBE_MAP_LOG
+    final_map=$(probe_hosts_map "${hosts}")
+    if [ -n "${saved_map_log}" ]; then PROBE_MAP_LOG="${saved_map_log}"; export PROBE_MAP_LOG
+    else unset PROBE_MAP_LOG
     fi
+    autoselect_print_domain_report "${final_map_file}" "${hosts}"
     if catalog_has_video "${hosts}"; then
         local live_video live_ok live_kbps
         live_video=$(probe_youtube_video)
@@ -309,6 +465,7 @@ catalog_autoselect() {
         fi
     fi
     tui_info "Проверены TCP/TLS; голосовой UDP-трафик проверяйте в Discord."
+    z2m_transaction_commit
     tui_pause
 }
 

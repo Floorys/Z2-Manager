@@ -42,3 +42,15 @@ The additional legacy `4pda.bin`, `max.bin` and `t2.bin` payloads are retained f
 compatibility, but the current catalog and generator do not reference them.
 Existing installed copies of old QUIC filenames are not automatically deleted:
 they may still be referenced by a user's own configuration.
+
+## Flowseal 2.0 pack
+
+Files named `flowseal_*.bin` are the original byte-for-byte blobs from
+[Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube)
+2.0.0 (source commit `71c60a9`). They are used only by the Flowseal 2.0 presets.
+The prefix keeps them separate from Z2-Manager's own payloads; in particular,
+`tls_clienthello_www_google_com.bin` here is the SNI-adjusted Z2-Manager copy,
+while `flowseal_tls_clienthello_www_google_com.bin` is Flowseal's unmodified file.
+This includes the Flowseal GameFilter payload `flowseal_ACTIVE_GAME_UDP.bin` and
+the renamed `flowseal_quic_initial_4pda_to.bin`. Flowseal's payloads are covered
+by the MIT license in `NOTICE`.

@@ -423,6 +423,16 @@ zapret_backup_config() {
             rm -r "${backup_file}"; return 1;
         }
     fi
+    if [ -f "${ZAPRET2_DIR}/.z2m-flowseal-gamefilter" ]; then
+        cp -p "${ZAPRET2_DIR}/.z2m-flowseal-gamefilter" "${backup_file}/flowseal-gamefilter" || {
+            rm -r "${backup_file}"; return 1;
+        }
+    fi
+    if [ -f "${ZAPRET2_DIR}/.z2m-ports-manual" ]; then
+        cp -p "${ZAPRET2_DIR}/.z2m-ports-manual" "${backup_file}/ports-manual" || {
+            rm -r "${backup_file}"; return 1;
+        }
+    fi
     echo "${backup_file}"
 }
 
@@ -472,6 +482,18 @@ zapret_restore_config() {
     rm -f "${ZAPRET2_DIR}/.z2m-doh-fix" || { rc=1; failed="${failed} doh"; }
     if [ -f "${backup_file}/doh-fix" ]; then
         cp -p "${backup_file}/doh-fix" "${ZAPRET2_DIR}/.z2m-doh-fix" || { rc=1; failed="${failed} doh"; }
+    fi
+    rm -f "${ZAPRET2_DIR}/.z2m-flowseal-gamefilter" || { rc=1; failed="${failed} flowseal-gamefilter"; }
+    if [ -f "${backup_file}/flowseal-gamefilter" ]; then
+        cp -p "${backup_file}/flowseal-gamefilter" "${ZAPRET2_DIR}/.z2m-flowseal-gamefilter" || {
+            rc=1; failed="${failed} flowseal-gamefilter";
+        }
+    fi
+    rm -f "${ZAPRET2_DIR}/.z2m-ports-manual" || { rc=1; failed="${failed} ports-manual"; }
+    if [ -f "${backup_file}/ports-manual" ]; then
+        cp -p "${backup_file}/ports-manual" "${ZAPRET2_DIR}/.z2m-ports-manual" || {
+            rc=1; failed="${failed} ports-manual";
+        }
     fi
     if [ "$(cat "${backup_file}/status")" = running ]; then
         # nfqws2 can need a moment after a crash; one retry covers a slow start
@@ -673,6 +695,50 @@ zapret_get_ports_udp() {
     echo "${val:-443}"
 }
 
+zapret_get_ports_tcp_keepalive() {
+    local val=""
+    if command -v uci >/dev/null 2>&1 && [ -f "${UCI_CONFIG}" ]; then
+        val="$(uci -q get "${UCI_SECTION}.NFQWS2_PORTS_TCP_KEEPALIVE")"
+    fi
+    if [ -z "${val}" ] && [ -f "${ZAPRET2_CONFIG}" ]; then
+        val="$(grep "^NFQWS2_PORTS_TCP_KEEPALIVE=" "${ZAPRET2_CONFIG}" 2>/dev/null | cut -d'=' -f2- | tr -d '"')"
+    fi
+    [ "${val}" = "0" ] && val=""
+    echo "${val}"
+}
+
+# Write NFQWS2_PORTS_TCP_KEEPALIVE to UCI and the flat config. An empty value
+# (also stored as 0 in UCI, like the package default) disables keepalive.
+zapret_write_ports_tcp_keepalive() {
+    local val="$1" rc=0
+    [ -z "${val}" ] || zapret_validate_ports "${val}" || return 2
+    if command -v uci >/dev/null 2>&1 && [ -f "${UCI_CONFIG}" ]; then
+        if [ -n "${val}" ]; then
+            uci set "${UCI_SECTION}.NFQWS2_PORTS_TCP_KEEPALIVE=${val}" || rc=1
+        else
+            uci set "${UCI_SECTION}.NFQWS2_PORTS_TCP_KEEPALIVE=0" || rc=1
+        fi
+        uci commit zapret2 2>/dev/null || rc=1
+    fi
+    if [ -f "${ZAPRET2_CONFIG}" ]; then
+        z2m_prepare_runtime || return 1
+        local tmp_keepalive
+        tmp_keepalive=$(mktemp "${Z2M_TMP}/keepalive.XXXXXX") || return 1
+        Z2M_KEEPALIVE="${val}" awk '
+            BEGIN {
+                line = "NFQWS2_PORTS_TCP_KEEPALIVE=\"" ENVIRON["Z2M_KEEPALIVE"] "\""
+                seen = 0
+            }
+            /^NFQWS2_PORTS_TCP_KEEPALIVE=/ { print line; seen = 1; next }
+            { print }
+            END { if (!seen) print line }
+        ' "${ZAPRET2_CONFIG}" > "${tmp_keepalive}" &&
+            cat "${tmp_keepalive}" > "${ZAPRET2_CONFIG}" || rc=1
+        rm -f "${tmp_keepalive}" 2>/dev/null
+    fi
+    return "${rc}"
+}
+
 zapret_set_ports() {
     zapret_validate_ports "${1:-${DEFAULT_PORTS_TCP}}" || return 2
     zapret_validate_ports "${2:-${DEFAULT_PORTS_UDP}}" || return 2
@@ -850,6 +916,7 @@ zapret_apply_opt() {
 
 zapret_set_opt_raw() {
     local new_opt="$1"
+    local keepalive_tcp="${2-__unset__}"
     [ -n "${new_opt}" ] || return 2
     zapret_opt_is_safe "${new_opt}" || return 2
     local rc=0
@@ -864,6 +931,14 @@ zapret_set_opt_raw() {
 
     # Automatically ensure full ports are active so Discord and Web traffic are intercepted
     zapret_ensure_full_ports || return 1
+
+    # WS (wssize_first_retry) needs full TCP interception for port 443. The
+    # optional second argument lets the caller set/clear it atomically with the
+    # option; callers that do not pass it keep the existing value untouched.
+    if [ "${keepalive_tcp}" != "__unset__" ] &&
+       [ "${keepalive_tcp}" != "$(zapret_get_ports_tcp_keepalive)" ]; then
+        zapret_write_ports_tcp_keepalive "${keepalive_tcp}" || rc=1
+    fi
 
     if command -v uci >/dev/null 2>&1 && [ -f "${UCI_CONFIG}" ]; then
         uci set "${UCI_SECTION}.NFQWS2_OPT=${new_opt}" || rc=1
