@@ -51,4 +51,6 @@ Files named `flowseal_*.bin` are the original byte-for-byte blobs from
 The prefix keeps them separate from Z2-Manager's own payloads; in particular,
 `tls_clienthello_www_google_com.bin` here is the SNI-adjusted Z2-Manager copy,
 while `flowseal_tls_clienthello_www_google_com.bin` is Flowseal's unmodified file.
-Flowseal's payloads are covered by the MIT license in `NOTICE`.
+This includes the Flowseal GameFilter payload `flowseal_ACTIVE_GAME_UDP.bin` and
+the renamed `flowseal_quic_initial_4pda_to.bin`. Flowseal's payloads are covered
+by the MIT license in `NOTICE`.

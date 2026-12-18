@@ -33,7 +33,7 @@ This project includes algorithms, strategies, and components from the following 
    Copyright (c) 2024-2026 Flowseal
 
    The Flowseal 2.0 preset pack is a converted subset of the strategies in
-   that repository. The original `lua/quic-upgrade.lua` helper and selected
-   fake payloads and hostlists are redistributed unchanged (the blobs use a
-   `flowseal_` filename prefix). See LICENSE.txt in the Flowseal repository
-   for the full MIT license text.
+    that repository. The original `lua/quic-upgrade.lua`, `lua/wssize-compensate.lua`
+    and `lua/wssize-retry.lua` helpers, selected fake payloads and hostlists are
+    redistributed unchanged (the blobs use a `flowseal_` filename prefix). See
+    LICENSE.txt in the Flowseal repository for the full MIT license text.

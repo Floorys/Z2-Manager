@@ -7,6 +7,8 @@ core/tui.sh
 core/zapret_service.sh
 fake/4pda.bin
 fake/flowseal_ACTIVE_DISCORD_UDP.bin
+fake/flowseal_ACTIVE_GAME_UDP.bin
+fake/flowseal_quic_initial_4pda_to.bin
 fake/flowseal_quic_initial_rutube_ru.bin
 fake/flowseal_quic_initial_www_google_com_2.bin
 fake/flowseal_quic_initial_www_google_com_3.bin
@@ -39,9 +41,13 @@ lists/zapret-hosts-flowseal-google.txt
 lists/zapret-hosts-user-exclude.txt
 lists/zapret-hosts-youtube.txt
 lists/zapret-ip-flowseal-exclude.txt
+lists/zapret-ipflowseal-all.txt
 lua/flowseal-quic-upgrade.lua
+lua/flowseal-wssize-compensate.lua
+lua/flowseal-wssize-retry.lua
 MANIFEST
 modules/autoselect.sh
+modules/flowseal_extra.sh
 modules/blockcheck.sh
 modules/custom_strategy.sh
 modules/diagnostics.sh

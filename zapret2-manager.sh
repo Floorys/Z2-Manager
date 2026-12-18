@@ -10,7 +10,7 @@ case "${1:-}" in
         ;;
     ''|--autoselect|-a|--generate|-g|--youtube|-yt|--discord|-dc|\
     --discord-voice|-dv|--voice|--doh-fix|--ports|-p|--quic|-q|--restart|-r|\
-    --blockcheck|-bc|--custom-strategy|-cs|--vpn|--flowseal|-fs|--update-zapret|-uz|--update-all|-ua|--update|-u)
+    --blockcheck|-bc|--custom-strategy|-cs|--vpn|--flowseal|-fs|--gamefilter|--youtube-ws|--update-zapret|-uz|--update-all|-ua|--update|-u)
         if [ "$(id -u 2>/dev/null)" != "0" ]; then
             printf "Ошибка: эта операция Zapret2-Manager требует прав root!\n" >&2
             printf "Запустите команду через sudo или войдите под учетной записью root.\n" >&2
@@ -61,6 +61,7 @@ for _mod in \
     "${Z2M_DIR}/strategies/candidates.sh" \
     "${Z2M_DIR}/strategies/catalog.sh" \
     "${Z2M_DIR}/strategies/flowseal.sh" \
+    "${Z2M_DIR}/modules/flowseal_extra.sh" \
     "${Z2M_DIR}/modules/autoselect.sh" \
     "${Z2M_DIR}/modules/generator.sh" \
     "${Z2M_DIR}/modules/diagnostics.sh" \
@@ -141,6 +142,60 @@ z2m_bootstrap() {
     fi
 }
 
+# Identify known strategy presets before showing their raw options. Extra
+# profiles such as WireGuard and YouTube WS are listed as separate tags.
+current_strategy_label() {
+    local opt="$1" base="$1" name="" label="" tags="" i candidate
+
+    if flowseal_opt_uses_ws_keepalive "${base}"; then
+        base=$(flowseal_remove_ws_profile "${base}") || base="${opt}"
+    fi
+    case " ${base} " in
+        *" --filter-l7=wireguard "*) base=$(vpn_wg_remove_profile "${base}") || base="${opt}" ;;
+    esac
+
+    if flowseal_opt_has_gamefilter "${base}"; then
+        i=1
+        while [ "${i}" -le "${FLOWSEAL_COUNT}" ]; do
+            candidate=$(flowseal_get_opt "${i}")
+            if [ "${candidate}" = "${base}" ]; then
+                name=$(flowseal_get_name "${i}")
+                break
+            fi
+            i=$((i + 1))
+        done
+        label="#Flowseal #General"
+        case "${name}" in *ALT*) label="${label} #Alt" ;; esac
+        [ -n "${name}" ] && label="${label} — ${name}" || label="${label} — составной профиль"
+    else
+        i=1
+        while [ "${i}" -le "${CATALOG_COUNT}" ]; do
+            candidate=$(catalog_get_opt "${i}")
+            if [ "${candidate}" = "${base}" ]; then
+                name=$(catalog_get_name "${i}")
+                break
+            fi
+            i=$((i + 1))
+        done
+        if [ -n "${name}" ]; then
+            label="#Catalog"
+            case "${name}" in *Flowseal*) label="${label} #General" ;; esac
+            case "${name}" in *ALT*) label="${label} #Alt" ;; esac
+            label="${label} — ${name}"
+        else
+            label="#Custom / составная стратегия"
+        fi
+    fi
+
+    case " ${opt} " in *" --filter-l7=wireguard "*) tags="${tags} #WireGuard" ;; esac
+    if flowseal_opt_has_gamefilter "${opt}" && [ "$(flowseal_gamefilter_mode)" != off ]; then
+        tags="${tags} #GameFilter"
+    fi
+    flowseal_opt_uses_ws_keepalive "${opt}" && tags="${tags} #YouTubeWS"
+    is_doh_running && tags="${tags} #UnlockDoH"
+    printf '%s%s\n' "${label}" "${tags}"
+}
+
 # 1. Меню управления службой Zapret2
 service_menu() {
     while true; do
@@ -165,11 +220,13 @@ service_menu() {
         printf "  %bАвтозапуск службы:%b %b\n" "${BOLD}" "${NC}" "${auto_st}"
         printf "  %bВерсия Zapret2   :%b %b%s%b\n" "${BOLD}" "${NC}" "${CYAN}" "${cur_ver:-не установлена}" "${NC}"
 
-        local cur_opt
+        local cur_opt cur_strategy
         cur_opt=$(zapret_get_opt)
+        cur_strategy=$(current_strategy_label "${cur_opt}")
         local short_opt
         short_opt=$(printf "%.55s" "${cur_opt}")
         [ ${#cur_opt} -gt 55 ] && short_opt="${short_opt}..."
+        printf "  %bСтратегия      :%b %b%s%b\n" "${BOLD}" "${NC}" "${CYAN}" "${cur_strategy}" "${NC}"
         printf "  %bПараметры NFQWS2 :%b %b%s%b\n" "${BOLD}" "${NC}" "${CYAN}" "${short_opt:-по умолчанию}" "${NC}"
         printf "%b  -------------------------------------------------------------------%b\n\n" "${DGRAY}" "${NC}"
 
@@ -221,6 +278,7 @@ service_menu() {
             4)
                 tui_banner
                 tui_header "Текущие параметры NFQWS2_OPT"
+                printf '# %s\n\n' "${cur_strategy}"
                 echo "${cur_opt}"
                 echo ""
                 tui_pause
@@ -323,17 +381,27 @@ strategy_menu() {
 # Task 5: Check case for non-numeric input first to prevent ash "bad number" errors
 flowseal_menu() {
     tui_banner
-    tui_header "Flowseal 2.0 — 24 сборки"
-    tui_info "Портированы доменные профили Flowseal ${FLOWSEAL_VERSION} (${FLOWSEAL_SOURCE_COMMIT})."
-    tui_info "Без IP-профилей, GameFilter и YouTube WS."
+    tui_header "Flowseal 2.0 — экспериментально"
+    tui_warn "Профили Flowseal, GameFilter и YouTube WS не проверены на всех провайдерах и роутерах; результат зависит от сети."
+    tui_info "Доменные и IP-профили Flowseal ${FLOWSEAL_VERSION} (${FLOWSEAL_SOURCE_COMMIT}); GameFilter: $(flowseal_gamefilter_mode), YouTube WS: $(flowseal_ws_mode_for_opt "$(zapret_get_opt)")."
     echo ""
     flowseal_list
+    printf "   G. Настроить GameFilter\n"
+    printf "   W. Включить / выключить YouTube WS\n"
     printf "   0. Назад\n\n"
 
     local sel
-    sel=$(tui_prompt "Выберите сборку Flowseal (0 для отмены)" "0")
+    sel=$(tui_prompt "Номер сборки, G — GameFilter, W — YouTube WS" "0")
     case "${sel}" in
         0|q|Q)
+            return 0
+            ;;
+        g|G)
+            flowseal_gamefilter_menu
+            return 0
+            ;;
+        w|W)
+            flowseal_ws_menu
             return 0
             ;;
         ''|*[!0-9]*)
@@ -357,7 +425,7 @@ flowseal_menu() {
         return 1
     }
     tui_info "Применяем сборку Flowseal: «${chosen_name}»..."
-    if zapret_set_opt "${chosen_opt}"; then
+    if zapret_set_opt "${chosen_opt}" "$(flowseal_keepalive_for_opt "${chosen_opt}")"; then
         tui_success "Стратегия Flowseal успешно применена!"
     else
         tui_error "Не удалось применить стратегию или перезапустить Zapret2."
@@ -377,7 +445,7 @@ manual_catalog_menu() {
         printf "  %b%2s.%b %s %b%s%b\n" "${BOLD}" "${i}" "${NC}" "$(tui_pad "${name}" 44)" "${DGRAY}" "${tagline}" "${NC}"
         i=$(( i + 1 ))
     done
-    printf "     %bF.%b %bFlowseal 2.0%b — 24 сборки (доменные профили)\n" "${BOLD}" "${NC}" "${CYAN}" "${NC}"
+    printf "     %bF.%b %bFlowseal 2.0%b — 24 сборки + IP/GameFilter/YouTube WS (экспериментально)\n" "${BOLD}" "${NC}" "${CYAN}" "${NC}"
     printf "   0. Назад в главное меню\n\n"
 
     local sel
@@ -409,7 +477,7 @@ manual_catalog_menu() {
                     esac
                 fi
                 tui_info "Применяем стратегию: «${chosen_name}»..."
-                if zapret_set_opt "${chosen_opt}"; then
+                if zapret_set_opt "${chosen_opt}" "$(flowseal_keepalive_for_opt "${chosen_opt}")"; then
                     tui_success "Стратегия успешно применена!"
                 else
                     tui_error "Не удалось применить стратегию или перезапустить Zapret2."
@@ -486,7 +554,7 @@ main_menu() {
 
         printf "  %b1.%b %bНастройка и служба Zapret2%b    %b(статус, запуск, перезапуск, автозапуск)%b\n" "${BOLD}" "${NC}" "${BLUE}" "${NC}" "${DGRAY}" "${NC}"
         printf "  %b2.%b %bПодбор и генерация стратегий%b  %b(генератор Asterlike, автоподбор, тесты)%b\n" "${BOLD}" "${NC}" "${MAGENTA}" "${NC}" "${DGRAY}" "${NC}"
-        printf "  %b3.%b %bКаталог готовых стратегий%b     %b(%s пресетов + Flowseal 2.0: 24)%b\n" "${BOLD}" "${NC}" "${WHITE}" "${NC}" "${DGRAY}" "${CATALOG_COUNT}" "${NC}"
+        printf "  %b3.%b %bКаталог готовых стратегий%b     %b(%s пресетов + Flowseal 2.0: экспериментально)%b\n" "${BOLD}" "${NC}" "${WHITE}" "${NC}" "${DGRAY}" "${CATALOG_COUNT}" "${NC}"
         printf "  %b4.%b %bИсправление Discord Voice%b     %b(звонки, RTC, custom.d script #50)%b\n" "${BOLD}" "${NC}" "${MAGENTA}" "${NC}" "${DGRAY}" "${NC}"
         printf "  %b5.%b %bПорты перехвата и блок QUIC%b   %b(порты TCP/UDP, блок UDP 443 для YouTube)%b\n" "${BOLD}" "${NC}" "${CYAN}" "${NC}" "${DGRAY}" "${NC}"
         printf "  %b6.%b %bНастройка DNS и DoH%b           %b(Google, Quad9, Xbox, Malw, фикс DoH)%b\n" "${BOLD}" "${NC}" "${GREEN}" "${NC}" "${DGRAY}" "${NC}"
@@ -494,13 +562,13 @@ main_menu() {
         printf "  %b8.%b %bДиагностика сети и блокировок%b %b(проверка DPI RST/Freeze, вердикты)%b\n" "${BOLD}" "${NC}" "${CYAN}" "${NC}" "${DGRAY}" "${NC}"
         printf "  %b9.%b %bСинхронизация файлов и блобов%b %b(копирование fake-блобов в /opt/zapret2)%b\n" "${BOLD}" "${NC}" "${DGRAY}" "${NC}" "${DGRAY}" "${NC}"
         printf " %b10.%b %bЦентр обновлений%b             %b(проверка и обновление Zapret2 и Z2-Manager)%b\n" "${BOLD}" "${NC}" "${DGRAY}" "${NC}" "${DGRAY}" "${NC}"
-        printf " %b11.%b %bДля опытных: BlockCheck2%b      %b(глубокий тест DPI с остановкой службы)%b\n" "${BOLD}" "${NC}" "${MAGENTA}" "${NC}" "${DGRAY}" "${NC}"
-        printf " %b12.%b %bСвоя стратегия (лаборатория)%b  %b(вставить, проверить, применить с откатом)%b\n" "${BOLD}" "${NC}" "${MAGENTA}" "${NC}" "${DGRAY}" "${NC}"
-        printf " %b13.%b %bVPN: обход WireGuard%b          %b(фейк перед handshake, экспериментально)%b\n" "${BOLD}" "${NC}" "${CYAN}" "${NC}" "${DGRAY}" "${NC}"
+        printf " %b11.%b %bСвоя стратегия (лаборатория)%b  %b(вставить, проверить, применить с откатом)%b\n" "${BOLD}" "${NC}" "${MAGENTA}" "${NC}" "${DGRAY}" "${NC}"
+        printf " %b12.%b %bVPN: обход WireGuard%b          %b(фейк перед handshake, экспериментально)%b\n" "${BOLD}" "${NC}" "${CYAN}" "${NC}" "${DGRAY}" "${NC}"
+        printf "  %bG.%b %bНастройка GameFilter%b          %b(экспериментально; сначала Flowseal: 3 → F)%b\n" "${BOLD}" "${NC}" "${CYAN}" "${NC}" "${DGRAY}" "${NC}"
         printf "  %b0.%b Выход\n\n" "${BOLD}" "${NC}"
 
         local choice
-        choice=$(tui_prompt "Выберите пункт меню" "1")
+        choice=$(tui_prompt "Выберите пункт меню (G — GameFilter)" "1")
 
         case "${choice}" in
             1)
@@ -537,14 +605,14 @@ main_menu() {
             10|u|U)
                 run_updates_menu
                 ;;
-            11|bc|BC)
-                run_blockcheck_menu
-                ;;
-            12|cs|CS)
+            11|cs|CS)
                 run_custom_strategy_menu
                 ;;
-            13|vpn|VPN)
+            12|vpn|VPN)
                 run_vpn_menu
+                ;;
+            g|G)
+                flowseal_gamefilter_menu
                 ;;
             0|q|Q)
                 echo ""
@@ -647,6 +715,7 @@ case "$1" in
     --flowseal|-fs)
         z2m_bootstrap
         if [ -z "${2:-}" ]; then
+            printf 'Flowseal 2.0 экспериментальный; совместимость зависит от провайдера и роутера.\n' >&2
             flowseal_list
             exit 0
         fi
@@ -661,7 +730,40 @@ case "$1" in
             exit 2
         fi
         _z2m_flowseal_opt=$(flowseal_get_opt "${2}") || exit 1
-        zapret_set_opt "${_z2m_flowseal_opt}"
+        printf 'Flowseal 2.0 экспериментальный; результат на вашей сети не гарантирован.\n' >&2
+        zapret_set_opt "${_z2m_flowseal_opt}" "$(flowseal_keepalive_for_opt "${_z2m_flowseal_opt}")"
+        exit $?
+        ;;
+    --gamefilter)
+        z2m_bootstrap
+        if [ -z "${2:-}" ]; then
+            flowseal_gamefilter_menu
+            exit $?
+        fi
+        case "${2}" in off|tcp|udp|all) ;; *)
+            printf 'Ошибка: режим GameFilter должен быть off, tcp, udp или all.\n' >&2
+            exit 2
+            ;;
+        esac
+        [ "${2}" = off ] || printf 'GameFilter экспериментальный; добавляет перехват портов 1024-65535 и может увеличить нагрузку.\n' >&2
+        flowseal_apply_gamefilter_mode "${2}"
+        exit $?
+        ;;
+    --youtube-ws)
+        z2m_bootstrap
+        if [ -z "${2:-}" ]; then
+            flowseal_ws_menu
+            exit $?
+        fi
+        case "${2}" in off|ws-fake|ws-disorder|ws-disorder2) ;; *)
+            printf 'Ошибка: профиль YouTube WS должен быть off, ws-fake, ws-disorder или ws-disorder2.\n' >&2
+            exit 2
+            ;;
+        esac
+        if [ "${2}" != off ]; then
+            printf 'YouTube WS экспериментальный: включает TCP keepalive на 443; нагрузка на роутер может вырасти.\n' >&2
+        fi
+        flowseal_apply_ws_mode "${2}"
         exit $?
         ;;
     --restart|-r)
@@ -711,7 +813,9 @@ case "$1" in
         printf "  z2m -bc | --blockcheck           BlockCheck2: глубокий тест DPI (для опытных)\n"
         printf "  z2m -cs | --custom-strategy      Своя стратегия: вставить, проверить, применить\n"
         printf "  z2m --vpn                        VPN: обход блокировки WireGuard (эксперим.)\n"
-        printf "  z2m -fs | --flowseal [N]         Flowseal 2.0: список или применить сборку N\n"
+         printf "  z2m -fs | --flowseal [N]         Flowseal 2.0 (экспериментально)\n"
+         printf "  z2m --gamefilter [off|tcp|udp|all] Экспериментальный GameFilter\n"
+         printf "  z2m --youtube-ws [off|ws-fake|ws-disorder|ws-disorder2] YouTube WS (экспериментально)\n"
         printf "  z2m -u  | --update               Центр обновлений (интерактивное меню)\n"
         printf "  z2m -uz | --update-zapret       Обновление пакета Zapret2 до актуальной версии\n"
         printf "  z2m -cu | -c | --check-update    Быстрая проверка доступных обновлений\n"

@@ -97,7 +97,7 @@ assert.ok(quic.length >= 1200 && (quic[0] & 0xc0) === 0xc0, 'QUIC long-header In
 console.log('ok - one generic QUIC Initial, no fictitious domain variants');
 
 const flowsealFiles = fs.readdirSync(dir).filter(f => f.startsWith('flowseal_'));
-assert.equal(flowsealFiles.length, 13, 'Flowseal 2.0 pack blobs');
+assert.equal(flowsealFiles.length, 15, 'Flowseal 2.0 pack blobs');
 for (const name of flowsealFiles) {
   const b = fs.readFileSync(path.join(dir, name));
   assert.ok(b.length > 0, `${name}: non-empty`);
