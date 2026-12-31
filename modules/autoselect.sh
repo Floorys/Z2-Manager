@@ -55,12 +55,16 @@ catalog_measure() {
     if [ "${first_ok}" -gt 0 ]; then
         # The stream check runs alongside the second host round, so its 2-6 s
         # do not add to the candidate's total time.
-        if [ "${use}" -eq 1 ]; then
-            ( probe_youtube_video > "${video_file}" 2>/dev/null ) &
+        local limit
+        limit=$(probe_job_limit)
+        if [ "$use" = 1 ] && [ "$limit" -gt 1 ]; then
+            ( probe_youtube_video > "$video_file" 2>/dev/null ) &
             video_pid=$!
+            limit=$((limit-1))
         fi
-        sleep "${Z2M_PROBE_REPEAT_DELAY:-1}"
-        second=$(probe_host_list "${hosts}")
+        sleep "$Z2M_PROBE_REPEAT_DELAY"
+        second=$(Z2M_PROBE_MAX_JOBS="$limit" probe_host_list "$hosts")
+        if [ "$use" = 1 ] && [ -z "$video_pid" ]; then video=$(probe_youtube_video); fi
     else
         second="${first}"
     fi
@@ -69,6 +73,8 @@ catalog_measure() {
         wait "${video_pid}" 2>/dev/null
         video=$(cat "${video_file}" 2>/dev/null)
         rm -f "${video_file}" 2>/dev/null
+    fi
+    if [ -n "${video:-}" ]; then
         v_ok=$(echo "${video}" | awk '{print $1 + 0}')
         v_kbps=$(echo "${video}" | awk '{print $3 + 0}')
     fi
@@ -142,7 +148,7 @@ autoselect_print_domain_report() {
         total=$(echo "${stats}" | awk '{print $2 + 0}')
         if [ "${total}" -eq 0 ]; then verdict="не проверен"
         elif [ "${ok}" -eq "${total}" ]; then verdict="OK (${ok}/${total})"
-        elif [ "${ok}" -eq 0 ]; then verdict="Блок (${ok}/${total})"
+        elif [ "${ok}" -eq 0 ]; then verdict="Нет ответа ($ok/$total)"
         else verdict="Нестабильно (${ok}/${total})"
         fi
         printf '  %-32s — %s\n' "${h}" "${verdict}"
@@ -277,7 +283,7 @@ catalog_autoselect() {
         if [ "${base_vok}" -eq 1 ]; then
             tui_success "Видео YouTube: поток идёт (${base_vkbps} КБ/с)."
         else
-            tui_warn "Видео YouTube: поток НЕ идёт (${base_vkbps} КБ/с) — открывается только сайт."
+            tui_warn "Проверка видео не прошла ($base_vkbps КБ/с)."
         fi
     fi
     local fast_hosts quick_file shortlist_file res_file map_dir
@@ -451,7 +457,11 @@ catalog_autoselect() {
     if [ -n "${saved_map_log}" ]; then PROBE_MAP_LOG="${saved_map_log}"; export PROBE_MAP_LOG
     else unset PROBE_MAP_LOG
     fi
-    autoselect_print_domain_report "${final_map_file}" "${hosts}"
+    autoselect_print_domain_report "$final_map_file" "$hosts"
+    if ! printf '%s\n' "$final_map" | awk '$2 == 1 {ok=1} END {exit !ok}'; then
+        tui_error "Ни один хост не прошёл итоговую проверку. Возвращаю исходные настройки."
+        return 1
+    fi
     if catalog_has_video "${hosts}"; then
         local live_video live_ok live_kbps
         live_video=$(probe_youtube_video)
@@ -460,8 +470,11 @@ catalog_autoselect() {
         if [ "${live_ok}" -eq 1 ]; then
             tui_success "Видео YouTube воспроизводится (${live_kbps} КБ/с)."
         else
-            tui_error "Видео YouTube НЕ воспроизводится (${live_kbps} КБ/с): стратегия открывает сайт, но не поток."
-            tui_info "Это не лечится перебором TLS-стратегий. Включите блок QUIC (z2m -q, меню 5, UDP 443), чтобы плеер ушёл на TCP, и повторите."
+            tui_warn "Итоговая проверка видео не прошла ($live_kbps КБ/с). Причина неизвестна."
+            if [ "$base_vok" = 1 ]; then
+                tui_error "До подбора видео проходило проверку. Возвращаю исходные настройки."
+                return 1
+            fi
         fi
     fi
     tui_info "Проверены TCP/TLS; голосовой UDP-трафик проверяйте в Discord."

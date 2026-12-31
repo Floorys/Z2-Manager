@@ -81,8 +81,8 @@ run_diagnostics() {
         local dpi_col="${YELLOW}"
         case "${dpi_verdict}" in
             Clean) dpi_col="${GREEN}" ;;
-            Reset) dpi_col="${RED}" ;;
-            Freeze) dpi_col="${MAGENTA}" ;;
+            Receive|TLS) dpi_col="$RED" ;;
+            Timeout) dpi_col="$MAGENTA" ;;
             DNSError) dpi_col="${YELLOW}" ;;
             NoConnection) dpi_col="${DGRAY}" ;;
             *) dpi_col="${RED}" ;;
@@ -92,7 +92,7 @@ run_diagnostics() {
         if [ "${is_ok}" -eq 1 ]; then
             printf "%b%s%b " "${GREEN}" "$(tui_pad "[+] Доступ" 11)" "${NC}"
         else
-            printf "%b%s%b " "${RED}" "$(tui_pad "[-] Блок" 11)" "${NC}"
+            printf "%b%s%b " "${RED}" "$(tui_pad "[-] Сбой" 11)" "${NC}"
         fi
         printf "%b%-14s%b\n" "${dpi_col}" "${dpi_verdict}" "${NC}"
     done
@@ -106,9 +106,9 @@ run_diagnostics() {
     if [ "${ok_hosts}" -eq "${total_hosts}" ]; then
         tui_success "Все сервисы доступны без признаков блокировок!"
     elif [ "${ok_hosts}" -ge 7 ]; then
-        tui_info "Большинство сервисов доступно. Основные блокировки обойдены."
+        tui_info "Большинство сервисов доступно. Часть проверок не прошла."
     else
-        tui_warn "Обнаружены активные блокировки. Рекомендуется запустить автоподбор стратегии (z2m -a)."
+        tui_warn "Многие хосты недоступны. Проверьте соединение и DNS."
     fi
 
     echo ""
@@ -121,19 +121,18 @@ run_diagnostics() {
         printf "  %bOK%b: скачано %s байт, средняя скорость %s КБ/с — ролик должен играть.\n" \
             "${GREEN}" "${NC}" "${Z2M_VIDEO_BYTES}" "${v_kbps}"
     else
-        printf "  %bПРОБЛЕМА%b: страница и превью открываются, но поток не идёт (%s КБ/с).\n" \
-            "${RED}" "${NC}" "${v_kbps}"
-        printf "  Это троттлинг/блокировка googlevideo, а не отсутствие TLS-обхода.\n"
-        printf "  Включите блок QUIC (z2m -q, меню 5, UDP 443) и проверьте снова.\n"
+        printf "  %bПроверка видео не прошла%b (%s КБ/с). Возможны ошибка сети, недоступная ссылка или отсутствие curl.\n" "$RED" "$NC" "$v_kbps"
     fi
 
-    echo ""
-    tui_header "3. Пояснение DPI вердиктов"
-    printf "  %bClean%b        - соединение проходит без признаков вмешательства DPI.\n" "${GREEN}" "${NC}"
-    printf "  %bReset%b        - провайдер отправляет поддельный TCP RST при отправке ClientHello SNI.\n" "${RED}" "${NC}"
-    printf "  %bFreeze%b       - пакет с именем хоста (SNI) молча сбрасывается ТСПУ/DPI (Drop).\n" "${MAGENTA}" "${NC}"
-    printf "  %bDNSError%b     - имя хоста не резолвится через DNS (включите DoH в меню 6).\n" "${YELLOW}" "${NC}"
-    printf "  %bNoConnection%b - порт недоступен (блокировка по IP или сбой маршрутизации).\n" "${DGRAY}" "${NC}"
+    tui_header "3. Что показали проверки"
+    printf '%s\n' \
+        '  Clean — проверка прошла.' \
+        '  Blocked — HTTP 451 или признаки страницы ограничения доступа.' \
+        '  TLS — ошибка согласования TLS. Receive — ошибка приёма данных.' \
+        '  Timeout — истекло время ожидания. NoConnection — соединение не установлено.' \
+        '  DNSError — ошибка DNS или локальный адрес в ответе.' \
+        '  TooLarge — ответ превысил лимит. Unavailable — проверка не прошла.' \
+        '  По одной ошибке нельзя установить, кто и почему прервал соединение.'
 
     tui_pause
 }

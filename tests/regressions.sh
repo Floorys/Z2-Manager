@@ -1678,3 +1678,45 @@ dns_failed_restart() (
     ! dns_change plain 192.0.2.1 192.0.2.2 && [ "$(cat "$config")" = saved ]
 )
 check "DNS restart failure restores the old upstream list" dns_failed_restart
+
+failed_final_probe() (
+    fixture
+    selector_fixture
+    if [ "$1" = run_strategy_generator ]; then
+        generator_fixture
+        probe_host_list() {
+            if [ "$(cat "$CASE_DIR/restarts")" = 2 ]; then echo '3 3 15 15'
+            else echo '0 3 0 15'; fi
+        }
+    else
+        probe_hosts_map() {
+            if [ -n "${PROBE_MAP_LOG:-}" ]; then echo "example.org 0"; else echo "example.org 1"; fi
+        }
+    fi
+    ! "$1" >/dev/null 2>&1 && [ "$(cat "$CASE_DIR/restarts")" = 3 ] &&
+        cmp -s "$CASE_DIR/original" "$ZAPRET2_CONFIG"
+)
+check "selector rolls back a failed final probe" failed_final_probe run_strategy_autoselect
+check "generator rolls back a failed final probe" failed_final_probe run_strategy_generator
+
+probe_shared_budget() (
+    fixture
+    probe_host_list() { echo "$Z2M_PROBE_MAX_JOBS"; }
+    probe_job_limit() { echo "$Z2M_PROBE_MAX_JOBS"; }
+    Z2M_PROBE_MAX_JOBS=5
+    [ "$(probe_lists2 a b | tr '\n' ' ')" = '3 2 ' ] || return 1
+    Z2M_PROBE_MAX_JOBS=1
+    [ "$(probe_lists2 a b | tr '\n' ' ')" = '1 1 ' ]
+)
+check "two simultaneous lists split a single concurrency budget" probe_shared_budget
+
+probe_error_labels() (
+    fixture
+    probe_dns_resolve() { echo 192.0.2.1; }
+    curl() { return "$error"; }
+    error=28
+    [ "$(probe_dpi_verdict example.org)" = Timeout ] || return 1
+    error=35
+    [ "$(probe_dpi_verdict example.org)" = TLS ]
+)
+check "timeout and TLS errors do not claim a specific cause" probe_error_labels
