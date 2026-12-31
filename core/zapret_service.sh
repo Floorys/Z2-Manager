@@ -433,6 +433,11 @@ zapret_backup_config() {
             rm -r "${backup_file}"; return 1;
         }
     fi
+    if [ -f "${ZAPRET2_DIR}/.z2m-vpn-ports" ]; then
+        cp -p "${ZAPRET2_DIR}/.z2m-vpn-ports" "${backup_file}/vpn-ports" || {
+            rm -r "${backup_file}"; return 1;
+        }
+    fi
     echo "${backup_file}"
 }
 
@@ -444,10 +449,15 @@ zapret_log_hint() {
     [ "${Z2M_LOG_HINT_SHOWN:-0}" = 1 ] && return 0
     command -v logread >/dev/null 2>&1 || return 0
     local lines
-    lines=$(logread 2>/dev/null | grep -iE 'nfqws|zapret' | tail -n 6)
+    # LuCI logs "accepted login ... /admin/services/zapret2/settings" through
+    # uhttpd as daemon.err; it mentions zapret only in the URL and is not a
+    # service error. Filter it so the hint shows the actual nfqws message.
+    lines=$(logread 2>/dev/null | grep -iE 'nfqws|zapret' \
+        | grep -viE 'luci:|/admin/services/zapret' | tail -n 6)
     [ -n "${lines}" ] || return 0
     Z2M_LOG_HINT_SHOWN=1
-    printf '%s\n' "${lines}" >&2
+    # Progress lines have no trailing newline; drop the current line first.
+    printf '\r\033[K%s\n' "${lines}" >&2
 }
 
 # Stop using the current custom script before replacing it, so its firewall
@@ -493,6 +503,12 @@ zapret_restore_config() {
     if [ -f "${backup_file}/ports-manual" ]; then
         cp -p "${backup_file}/ports-manual" "${ZAPRET2_DIR}/.z2m-ports-manual" || {
             rc=1; failed="${failed} ports-manual";
+        }
+    fi
+    rm -f "${ZAPRET2_DIR}/.z2m-vpn-ports" || { rc=1; failed="${failed} vpn-ports"; }
+    if [ -f "${backup_file}/vpn-ports" ]; then
+        cp -p "${backup_file}/vpn-ports" "${ZAPRET2_DIR}/.z2m-vpn-ports" || {
+            rc=1; failed="${failed} vpn-ports";
         }
     fi
     if [ "$(cat "${backup_file}/status")" = running ]; then

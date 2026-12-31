@@ -155,7 +155,7 @@ strategy_generator_worker() {
                 "${i}" "$(tui_pad "${c_name}" 32)" \
                 "${RED}" "$(tui_pad "Сбой" 12)" "${NC}" \
                 "${RED}" "$(tui_pad "Сбой" 12)" "${NC}" \
-                "${DGRAY}" "$(tui_pad "-" 8)" "${NC}" "${gw_safe}"
+                "${DGRAY}" "$(tui_pad "-" 8)" "${NC}" "${DGRAY}-${NC}"
             cand_scores_d="${cand_scores_d} ${i}:0"
             cand_scores_y="${cand_scores_y} ${i}:0"
             i=$(( i + 1 ))
@@ -168,7 +168,7 @@ strategy_generator_worker() {
                 "${i}" "$(tui_pad "${c_name}" 32)" \
                 "${RED}" "$(tui_pad "Сбой" 12)" "${NC}" \
                 "${RED}" "$(tui_pad "Сбой" 12)" "${NC}" \
-                "${DGRAY}" "$(tui_pad "-" 8)" "${NC}" "${gw_safe}"
+                "${DGRAY}" "$(tui_pad "-" 8)" "${NC}" "${DGRAY}-${NC}"
             cand_scores_d="${cand_scores_d} ${i}:0"
             cand_scores_y="${cand_scores_y} ${i}:0"
             i=$(( i + 1 ))

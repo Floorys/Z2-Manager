@@ -165,6 +165,18 @@ snapshot_uci_and_flat() (
 )
 check "snapshot restores both UCI and flat config" snapshot_uci_and_flat
 
+vpn_state_snapshot_roundtrip() (
+    fixture
+    local state backup
+    state="${ZAPRET2_DIR}/.z2m-vpn-ports"
+    printf '443|443,51820\n' > "${state}" || return 1
+    backup=$(zapret_backup_config) || return 1
+    printf '80|80,51820\n' > "${state}" || return 1
+    zapret_restore_config "${backup}" &&
+        [ "$(cat "${state}")" = '443|443,51820' ]
+)
+check "transaction snapshot restores WireGuard UDP port state" vpn_state_snapshot_roundtrip
+
 selector_fixture() {
     CATALOG_COUNT=1
     FLOWSEAL_COUNT=0
@@ -1012,18 +1024,50 @@ check "VPN preset checks whether the WireGuard port is intercepted" vpn_port_ran
 
 vpn_profile_add_remove() (
     local opt with without
-    opt="--filter-tcp=80 --lua-desync=drop --new --filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=multisplit:pos=1"
+    opt="--blob=tls_google:@/tmp/tls.bin --filter-udp=1-65535 --payload=all --lua-desync=drop --new --filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=multisplit:pos=1"
     with=$(vpn_wg_add_profile "${opt}" 51820 real) || return 1
-    echo "${with}" | grep -q -- '--blob=wireguard_init:@' || return 1
+    echo "${with}" | grep -q -- '--blob=z2m_wireguard_init:@' || return 1
+    echo "${with}" | grep -q -- '--blob=tls_google:@/tmp/tls.bin' || return 1
     echo "${with}" | grep -q -- '--filter-udp=51820' || return 1
     echo "${with}" | grep -q -- '--filter-l7=wireguard' || return 1
     echo "${with}" | grep -q -- 'wireguard_initiation' || return 1
     echo "${with}" | grep -q -- 'repeats=11' || return 1
+    printf '%s\n' "${with}" | awk '{ wg=index($0,"--filter-l7=wireguard"); broad=index($0,"--filter-udp=1-65535"); exit !(wg && broad && wg < broad) }' || return 1
     [ "$(vpn_wg_add_profile "${with}" 51820 real)" = "${with}" ] || return 1
     without=$(vpn_wg_remove_profile "${with}")
     [ "${without}" = "${opt}" ]
 )
 check "VPN preset adds and removes the real WireGuard profile idempotently" vpn_profile_add_remove
+
+vpn_user_wireguard_profile_preserved() (
+    local opt with without
+    opt="--blob=user_wg_init:@/tmp/user-wg.bin --blob=tls_google:@/tmp/tls.bin --filter-l7=wireguard --payload=wireguard_initiation --out-range=-n2 --lua-desync=fake:blob=user_wg_init:repeats=11 --new --filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=multisplit:pos=1"
+    with=$(vpn_wg_add_profile "${opt}" common real) || return 1
+    without=$(vpn_wg_remove_profile "${with}")
+    [ "${without}" = "${opt}" ]
+)
+check "VPN preset removal preserves user WireGuard rules and global blobs" vpn_user_wireguard_profile_preserved
+
+vpn_blob_path_rejects_invalid_copy() (
+    fixture
+    mkdir -p "${ZAPRET2_FAKE_DIR}"
+    dd if=/dev/zero of="${ZAPRET2_FAKE_DIR}/wireguard_initiation.bin" bs=148 count=1 2>/dev/null || return 1
+    [ "$(vpn_wg_blob_path)" = "${Z2M_DIR}/fake/wireguard_initiation.bin" ]
+)
+check "VPN preset skips an invalid installed blob and uses the validated bundled one" vpn_blob_path_rejects_invalid_copy
+
+vpn_apply_requires_base_strategy() (
+    fixture
+    local udp_before
+    udp_before=$(zapret_get_ports_udp)
+    zapret_get_opt() { echo '--blob=tls_google:@/tmp/tls.bin'; }
+    ! vpn_wg_apply common real >/dev/null 2>&1 || return 1
+    cmp -s "${ZAPRET2_CONFIG}" "${CASE_DIR}/original" &&
+        [ "$(zapret_get_ports_udp)" = "${udp_before}" ] &&
+        [ ! -f "${ZAPRET2_DIR}/.z2m-vpn-ports" ] &&
+        [ ! -f "${ZAPRET2_DIR}/.z2m-ports-manual" ]
+)
+check "VPN preset requires a base strategy before changing ports or globals" vpn_apply_requires_base_strategy
 
 vpn_zero_profile() (
     local profile
@@ -1058,11 +1102,11 @@ check "VPN prompt returns only the chosen port spec on stdout" vpn_prompt_spec_s
 
 vpn_auto_mode_restores_ports() (
     fixture
+    zapret_write_opt_to_config '--filter-tcp=443 --payload=tls_client_hello --lua-desync=multisplit:pos=1' || return 1
     zapret_get_ports_tcp() { echo "80,443"; }
     zapret_get_ports_udp() { cat "${CASE_DIR}/udp" 2>/dev/null || echo "443"; }
     zapret_set_ports() { printf '%s\n' "$2" > "${CASE_DIR}/udp"; }
     zapret_set_opt() { printf 'NFQWS2_OPT="%s"\n' "$1" > "${ZAPRET2_CONFIG}"; }
-    zapret_get_opt() { echo "base-opt"; }
     vpn_wg_apply auto real >/dev/null 2>&1 || return 1
     [ "$(cat "${CASE_DIR}/udp")" = "1-65535" ] || return 1
     grep -q 'filter-l7=wireguard' "${ZAPRET2_CONFIG}" || return 1
@@ -1074,11 +1118,11 @@ check "VPN auto mode intercepts all UDP and disable restores the old list" vpn_a
 
 vpn_apply_enables_port() (
     fixture
+    zapret_write_opt_to_config '--filter-tcp=443 --payload=tls_client_hello --lua-desync=multisplit:pos=1' || return 1
     zapret_get_ports_tcp() { echo "80,443"; }
     zapret_get_ports_udp() { echo "443"; }
     zapret_set_ports() { printf '%s\n' "$2" > "${CASE_DIR}/ports"; }
     zapret_set_opt() { printf 'NFQWS2_OPT="%s"\n' "$1" > "${ZAPRET2_CONFIG}"; }
-    zapret_get_opt() { echo "base-opt"; }
     vpn_wg_apply 51820 >/dev/null 2>&1 || return 1
     grep -q '51820' "${CASE_DIR}/ports" || return 1
     grep -q 'filter-l7=wireguard' "${ZAPRET2_CONFIG}" || return 1
@@ -1086,6 +1130,94 @@ vpn_apply_enables_port() (
     grep -q 'repeats=11' "${ZAPRET2_CONFIG}"
 )
 check "VPN preset adds the real blob and the WireGuard port to the intercepted UDP list" vpn_apply_enables_port
+
+vpn_cycle_restores_ports_and_manual_marker() (
+    fixture
+    local marker opt
+    marker="${ZAPRET2_DIR}/.z2m-ports-manual"
+    opt='--filter-tcp=443 --payload=tls_client_hello --lua-desync=multisplit:pos=1'
+    printf 'NFQWS2_ENABLE="1"\n' >> "${ZAPRET2_CONFIG}" || return 1
+    zapret_write_opt_to_config "${opt}" || return 1
+    cp "${ZAPRET2_CONFIG}" "${CASE_DIR}/original" || return 1
+    [ ! -f "${marker}" ] || return 1
+    z2m_run_guarded vpn_wg_apply common real >/dev/null 2>&1 || return 1
+    [ -f "${marker}" ] || return 1
+    z2m_run_guarded vpn_wg_disable >/dev/null 2>&1 || return 1
+    [ ! -f "${marker}" ] &&
+        [ "$(zapret_get_ports_udp)" = '443' ] &&
+        [ ! -f "${ZAPRET2_DIR}/.z2m-vpn-ports" ] &&
+        cmp -s "${ZAPRET2_CONFIG}" "${CASE_DIR}/original"
+)
+check "WireGuard apply and disable restore UDP ports and manual-port state" vpn_cycle_restores_ports_and_manual_marker
+
+vpn_apply_rollback_restores_state() (
+    fixture
+    zapret_write_opt_to_config '--filter-tcp=443 --payload=tls_client_hello --lua-desync=multisplit:pos=1' || return 1
+    cp "${ZAPRET2_CONFIG}" "${CASE_DIR}/original" || return 1
+    FAIL_AT=2
+    ! z2m_run_guarded vpn_wg_apply common real >/dev/null 2>&1 || return 1
+    [ ! -f "${ZAPRET2_DIR}/.z2m-vpn-ports" ] &&
+        [ ! -f "${ZAPRET2_DIR}/.z2m-ports-manual" ] &&
+        cmp -s "${ZAPRET2_CONFIG}" "${CASE_DIR}/original" &&
+        [ "$(cat "${CASE_DIR}/status")" = running ]
+)
+check "failed WireGuard apply rolls back its UDP state and ports" vpn_apply_rollback_restores_state
+
+vpn_disable_rollback_restores_state() (
+    fixture
+    local state opt applied
+    applied='80,443,1194,5060,51820'
+    opt=$(vpn_wg_add_profile '--filter-tcp=443 --payload=tls_client_hello --lua-desync=multisplit:pos=1' common real) || return 1
+    printf 'NFQWS2_OPT="%s"\nNFQWS2_PORTS_TCP="80,443"\nNFQWS2_PORTS_UDP="%s"\nDISABLE_CUSTOM="1"\n' \
+        "${opt}" "${applied}" > "${ZAPRET2_CONFIG}" || return 1
+    cp "${ZAPRET2_CONFIG}" "${CASE_DIR}/original" || return 1
+    state=$(vpn_wg_ports_state_file)
+    printf '443|%s\n' "${applied}" > "${state}" || return 1
+    FAIL_AT=2
+    ! z2m_run_guarded vpn_wg_disable >/dev/null 2>&1 || return 1
+    cmp -s "${ZAPRET2_CONFIG}" "${CASE_DIR}/original" &&
+        [ "$(cat "${state}")" = "443|${applied}" ] &&
+        [ "$(cat "${CASE_DIR}/status")" = running ]
+)
+check "failed WireGuard disable keeps its profile and UDP restore marker" vpn_disable_rollback_restores_state
+
+vpn_disable_requires_base_strategy() (
+    fixture
+    local opt state applied
+    applied='80,443,1194,5060,51820'
+    opt=$(vpn_wg_add_profile '--blob=tls_google:@/tmp/tls.bin' common real) || return 1
+    printf 'NFQWS2_OPT="%s"\nNFQWS2_PORTS_TCP="80,443"\nNFQWS2_PORTS_UDP="%s"\nDISABLE_CUSTOM="1"\n' \
+        "${opt}" "${applied}" > "${ZAPRET2_CONFIG}" || return 1
+    state=$(vpn_wg_ports_state_file)
+    printf '443|%s|0\n' "${applied}" > "${state}" || return 1
+    cp "${ZAPRET2_CONFIG}" "${CASE_DIR}/original" || return 1
+    ! vpn_wg_disable >/dev/null 2>&1 || return 1
+    cmp -s "${ZAPRET2_CONFIG}" "${CASE_DIR}/original" &&
+        [ "$(cat "${state}")" = "443|${applied}|0" ] &&
+        [ ! -f "${ZAPRET2_DIR}/.z2m-ports-manual" ] &&
+        [ "$(cat "${CASE_DIR}/status")" = running ]
+)
+check "WireGuard disable refuses to remove the only strategy" vpn_disable_requires_base_strategy
+
+vpn_reapply_keeps_manual_ports() (
+    fixture
+    local udp_file state
+    udp_file="${CASE_DIR}/udp"
+    zapret_write_opt_to_config '--filter-tcp=443 --payload=tls_client_hello --lua-desync=multisplit:pos=1' || return 1
+    printf '443\n' > "${udp_file}"
+    zapret_get_ports_tcp() { echo '80,443'; }
+    zapret_get_ports_udp() { cat "${udp_file}"; }
+    zapret_set_ports() { printf '%s\n' "$2" > "${udp_file}"; }
+    zapret_set_opt() { zapret_write_opt_to_config "$1"; }
+    vpn_wg_apply common real >/dev/null 2>&1 || return 1
+    printf '12000\n' > "${udp_file}"
+    vpn_wg_apply common real >/dev/null 2>&1 || return 1
+    state=$(vpn_wg_ports_state_file)
+    [ "$(cut -d'|' -f1 "${state}")" = '12000' ] || return 1
+    vpn_wg_disable >/dev/null 2>&1 || return 1
+    [ "$(cat "${udp_file}")" = '12000' ]
+)
+check "WireGuard reapply preserves manually changed UDP ports" vpn_reapply_keeps_manual_ports
 
 service_enable_toggle() (
     fixture
@@ -1179,6 +1311,19 @@ log_hint_printed_once() (
     [ -s "${CASE_DIR}/hint1" ] && [ ! -s "${CASE_DIR}/hint2" ]
 )
 check "service log hint is printed once per run, not per strategy" log_hint_printed_once
+
+log_hint_skips_luci_noise() (
+    fixture
+    logread() {
+        echo 'Sun Dec 20 23:39:14 2026 daemon.err uhttpd[2980]: [info] luci: accepted login on /admin/services/zapret2/settings for root from 192.168.10.118'
+        echo 'Sun Dec 20 23:39:15 2026 daemon.err nfqws2[1234]: unknown option --lua-desync'
+    }
+    Z2M_LOG_HINT_SHOWN=0
+    zapret_log_hint 2>"${CASE_DIR}/hint"
+    ! grep -q 'accepted login' "${CASE_DIR}/hint" &&
+        grep -q 'nfqws2' "${CASE_DIR}/hint"
+)
+check "service log hint shows nfqws errors without LuCI access-log noise" log_hint_skips_luci_noise
 
 test_current_strategy_renders_ok() (
     fixture

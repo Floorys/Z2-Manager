@@ -23,7 +23,8 @@
 [ -f "${Z2M_DIR}/core/tui.sh" ] && . "${Z2M_DIR}/core/tui.sh"
 [ -f "${Z2M_DIR}/core/zapret_service.sh" ] && . "${Z2M_DIR}/core/zapret_service.sh"
 
-VPN_WG_BLOB_ALIAS="wireguard_init"
+VPN_WG_BLOB_ALIAS="z2m_wireguard_init"
+VPN_WG_LEGACY_BLOB_ALIAS="wireguard_init"
 VPN_WG_ZERO_BLOB="0x00000000000000000000000000000000"
 VPN_WG_COMMON_PORTS="80,443,1194,5060,51820"
 VPN_WG_DEFAULT_SPEC="${VPN_WG_DEFAULT_SPEC:-common}"
@@ -31,10 +32,14 @@ VPN_WG_DEFAULT_MODE="${VPN_WG_DEFAULT_MODE:-real}"
 
 # Installed copy first, repository copy for tests and raw updates.
 vpn_wg_blob_path() {
-    local f
+    local f size header
     for f in "${ZAPRET2_FAKE_DIR}/wireguard_initiation.bin" \
              "${Z2M_DIR}/fake/wireguard_initiation.bin"; do
-        if [ -f "${f}" ]; then
+        [ -f "${f}" ] || continue
+        size=$(wc -c < "${f}" 2>/dev/null | tr -d '[:space:]')
+        [ "${size}" = 148 ] || continue
+        header=$(od -An -N4 -tu1 "${f}" 2>/dev/null | awk '{$1=$1; print}')
+        if [ "${header}" = '1 0 0 0' ]; then
             printf '%s\n' "${f}"
             return 0
         fi
@@ -48,12 +53,30 @@ vpn_wg_blob_arg() {
     printf '%s' "--blob=${VPN_WG_BLOB_ALIAS}:@${f}"
 }
 
-# Which preset is currently active: real, zero or off.
+vpn_wg_has_managed_profile() {
+    case "$1" in
+        *'--filter-l7=wireguard'*'--payload=wireguard_initiation'*'--out-range=-n2'*"--lua-desync=fake:blob=${VPN_WG_BLOB_ALIAS}:repeats=11"*|\
+        *'--filter-l7=wireguard'*'--payload=wireguard_initiation'*'--out-range=-n2'*"--lua-desync=fake:blob=${VPN_WG_LEGACY_BLOB_ALIAS}:repeats=11"*|\
+        *'--filter-l7=wireguard'*'--payload=wireguard_initiation,wireguard_cookie'*'--out-range=-n2'*"--lua-desync=fake:blob=${VPN_WG_ZERO_BLOB}:repeats=2"*)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+vpn_wg_has_base_strategy() {
+    printf '%s\n' "$1" | grep -Eq '(^|[[:space:]])--filter-[^[:space:]]+'
+}
+
+# Which manager preset is currently active: real, zero or off.
 vpn_wg_mode() {
-    case "$(zapret_get_opt)" in
-        *"--blob=${VPN_WG_BLOB_ALIAS}:@"*) printf '%s\n' "real" ;;
-        *"--filter-l7=wireguard"*) printf '%s\n' "zero" ;;
-        *) printf '%s\n' "off" ;;
+    local opt
+    opt=$(zapret_get_opt)
+    vpn_wg_has_managed_profile "${opt}" || { printf '%s\n' off; return 0; }
+    case "${opt}" in
+        *"--lua-desync=fake:blob=${VPN_WG_BLOB_ALIAS}:repeats=11"*|\
+        *"--lua-desync=fake:blob=${VPN_WG_LEGACY_BLOB_ALIAS}:repeats=11"*) printf '%s\n' real ;;
+        *) printf '%s\n' zero ;;
     esac
 }
 
@@ -122,7 +145,31 @@ vpn_wg_profile() {
     esac
 }
 
-# Append a WireGuard profile to an NFQWS2_OPT line (idempotent).
+# Insert the handshake matcher before any existing profile so a broader UDP
+# rule cannot win NFQWS2's first-match selection.
+vpn_wg_prepend_profile() {
+    local opt="$1" profile="$2" token globals="" body="" started=0
+    local IFS=' '
+    set -f
+    for token in ${opt}; do
+        if [ "${started}" -eq 0 ]; then
+            case "${token}" in --filter-*) started=1 ;; esac
+        fi
+        if [ "${started}" -eq 0 ]; then
+            globals="${globals}${globals:+ }${token}"
+        else
+            body="${body}${body:+ }${token}"
+        fi
+    done
+    set +f
+    if [ -n "${body}" ]; then
+        printf '%s%s%s --new %s\n' "${globals}" "${globals:+ }" "${profile}" "${body}"
+    else
+        printf '%s%s%s\n' "${globals}" "${globals:+ }" "${profile}"
+    fi
+}
+
+# Add a WireGuard profile to an NFQWS2_OPT line (idempotent).
 vpn_wg_add_profile() {
     local opt="$1" spec="${2:-${VPN_WG_DEFAULT_SPEC}}" mode="${3:-${VPN_WG_DEFAULT_MODE}}" profile blob
     profile=$(vpn_wg_profile "${spec}" "${mode}") || return 2
@@ -133,42 +180,63 @@ vpn_wg_add_profile() {
             *) opt="${blob}${opt:+ ${opt}}" ;;
         esac
     fi
-    case " ${opt} " in
-        *" --filter-l7=wireguard "*) printf '%s\n' "${opt}" ;;
-        *)
-            if [ -n "${opt}" ]; then
-                printf '%s --new %s\n' "${opt}" "${profile}"
-            else
-                printf '%s\n' "${profile}"
-            fi
-            ;;
-    esac
+    vpn_wg_has_managed_profile "${opt}" && { printf '%s\n' "${opt}"; return 0; }
+    vpn_wg_prepend_profile "${opt}" "${profile}"
 }
 
 # Drop the blob definition so disabling the preset cannot leave nfqws2 pointing
 # at a file that a later package update may remove.
 vpn_wg_strip_blob() {
-    printf '%s\n' "$1" | sed 's/--blob=wireguard_init:@[^ ]*//g' | tr -s ' ' | sed 's/^ //; s/ $//'
+    local opt="$1"
+    if ! printf '%s\n' "${opt}" | grep -Fq -- "--lua-desync=fake:blob=${VPN_WG_BLOB_ALIAS}"; then
+        opt=$(printf '%s\n' "${opt}" | sed "s|--blob=${VPN_WG_BLOB_ALIAS}:@[^ ]*||g")
+    fi
+    if ! printf '%s\n' "${opt}" | grep -Fq -- "--lua-desync=fake:blob=${VPN_WG_LEGACY_BLOB_ALIAS}"; then
+        opt=$(printf '%s\n' "${opt}" | sed "s|--blob=${VPN_WG_LEGACY_BLOB_ALIAS}:@[^ ]*||g")
+    fi
+    printf '%s\n' "${opt}" | tr -s ' ' | sed 's/^ //; s/ $//'
 }
 
-# Remove every profile that carries the WireGuard filter.
+# Remove only manager-generated profiles; preserve user-defined WireGuard rules.
 vpn_wg_remove_profile() {
     local opt="$1" without
-    without=$(Z2M_OPT="${opt}" LC_ALL=C awk 'BEGIN {
-        rest = ENVIRON["Z2M_OPT"]
-        n = 0
-        while (length(rest) > 0) {
-            idx = index(rest, " --new ")
-            if (idx > 0) { seg = substr(rest, 1, idx - 1); rest = substr(rest, idx + 7) }
-            else { seg = rest; rest = "" }
-            if (seg ~ /--filter-l7=wireguard/) continue
-            segs[++n] = seg
+    without=$(Z2M_OPT="${opt}" Z2M_WG_ALIAS="${VPN_WG_BLOB_ALIAS}" \
+        Z2M_WG_LEGACY="${VPN_WG_LEGACY_BLOB_ALIAS}" Z2M_WG_ZERO="${VPN_WG_ZERO_BLOB}" LC_ALL=C awk '
+        function is_manager(p) {
+            return index(p, "--filter-l7=wireguard") &&
+                index(p, "--payload=wireguard_initiation") && index(p, "--out-range=-n2") &&
+                (index(p, "--lua-desync=fake:blob=" ENVIRON["Z2M_WG_ALIAS"] ":repeats=11") ||
+                 index(p, "--lua-desync=fake:blob=" ENVIRON["Z2M_WG_LEGACY"] ":repeats=11") ||
+                 index(p, "--lua-desync=fake:blob=" ENVIRON["Z2M_WG_ZERO"] ":repeats=2"))
         }
-        out = (n > 0 ? segs[1] : "")
-        for (i = 2; i <= n; i++) out = out " --new " segs[i]
-        print out
-        exit
-    }')
+        BEGIN {
+            count = split(ENVIRON["Z2M_OPT"], token, /[ \t]+/)
+            global = current = ""
+            started = profiles = 0
+            for (i = 1; i <= count; i++) {
+                if (token[i] == "") continue
+                if (!started && token[i] !~ /^--filter-/) {
+                    global = global (global == "" ? "" : " ") token[i]
+                    continue
+                }
+                started = 1
+                if (token[i] == "--new") {
+                    if (current != "") profile[++profiles] = current
+                    current = ""
+                } else {
+                    current = current (current == "" ? "" : " ") token[i]
+                }
+            }
+            if (current != "") profile[++profiles] = current
+            out = global
+            kept = 0
+            for (i = 1; i <= profiles; i++) {
+                if (is_manager(profile[i])) continue
+                if (kept++) out = out " --new " profile[i]
+                else out = out (out == "" ? "" : " ") profile[i]
+            }
+            print out
+        }')
     vpn_wg_strip_blob "${without}"
 }
 
@@ -178,36 +246,47 @@ vpn_wg_ports_state_file() {
 }
 
 vpn_wg_ports_state_save() {
-    local f orig="$1" applied="$2" old
+    local f orig="$1" applied="$2" manual="$3" tmp
     f=$(vpn_wg_ports_state_file)
-    if [ -f "${f}" ]; then
-        old=$(cat "${f}" 2>/dev/null)
-        [ -n "${old}" ] && orig="${old%%|*}"
+    zapret_validate_ports "${orig}" && zapret_validate_ports "${applied}" || return 2
+    case "${manual}" in 0|1) ;; *) return 2 ;; esac
+    mkdir -p "${ZAPRET2_DIR}" 2>/dev/null || return 1
+    tmp=$(mktemp "${f}.XXXXXX") || return 1
+    if printf '%s|%s|%s\n' "${orig}" "${applied}" "${manual}" > "${tmp}" && mv -f "${tmp}" "${f}"; then
+        return 0
     fi
-    mkdir -p "${ZAPRET2_DIR}" 2>/dev/null
-    printf '%s|%s\n' "${orig}" "${applied}" > "${f}" 2>/dev/null
+    rm -f "${tmp}" 2>/dev/null
+    return 1
 }
 
 vpn_wg_ports_restore() {
-    local f cur state orig applied
+    local f cur state orig applied manual marker
     f=$(vpn_wg_ports_state_file)
     [ -f "${f}" ] || return 0
     state=$(cat "${f}" 2>/dev/null)
     orig="${state%%|*}"
-    applied="${state#*|}"
+    state="${state#*|}"
+    applied="${state%%|*}"
+    manual="${state#*|}"
+    case "${manual}" in 0|1) ;; *) manual=1 ;; esac
+    marker="${ZAPRET2_DIR}/.z2m-ports-manual"
     cur=$(zapret_get_ports_udp)
     if [ -n "${orig}" ] && [ "${cur}" = "${applied}" ]; then
         zapret_set_ports "$(zapret_get_ports_tcp)" "${orig}" || return 1
         tui_info "Вернул UDP-порты: ${orig}"
+        if [ "${manual}" = 1 ]; then : > "${marker}" || return 1
+        else rm -f "${marker}" || return 1
+        fi
     elif [ -n "${orig}" ]; then
         tui_info "UDP-порты менялись вручную — оставляю ${cur}."
+        : > "${marker}" || return 1
     fi
     rm -f "${f}" 2>/dev/null
     return 0
 }
 
 vpn_wg_apply() {
-    local spec="${1:-${VPN_WG_DEFAULT_SPEC}}" mode="${2:-${VPN_WG_DEFAULT_MODE}}" opt new_opt cur_udp new_udp
+    local spec="${1:-${VPN_WG_DEFAULT_SPEC}}" mode="${2:-${VPN_WG_DEFAULT_MODE}}" opt new_opt cur_udp new_udp state state_rest state_orig state_applied state_manual orig_udp orig_manual marker
     case "${spec}" in
         auto|common) ;;
         '') spec="${VPN_WG_DEFAULT_SPEC}" ;;
@@ -225,11 +304,35 @@ vpn_wg_apply() {
     esac
 
     if [ "${mode}" = "real" ] && ! vpn_wg_blob_path >/dev/null; then
-        tui_warn "Реальный WireGuard-блоб не найден — использую нулевой фейк."
-        mode="zero"
+        tui_error "Рабочий WireGuard-блоб не найден или повреждён (нужен 148-байтный initiation). Выберите нулевой режим отдельно или восстановите файл."
+        return 1
     fi
 
+    opt=$(vpn_wg_remove_profile "$(zapret_get_opt)")
+    if ! vpn_wg_has_base_strategy "${opt}"; then
+        tui_error "Сначала примените базовую стратегию Zapret2, затем добавьте к ней WireGuard."
+        return 1
+    fi
     cur_udp=$(zapret_get_ports_udp)
+    orig_udp="${cur_udp}"
+    marker="${ZAPRET2_DIR}/.z2m-ports-manual"
+    orig_manual=0
+    [ ! -f "${marker}" ] || orig_manual=1
+    state=$(cat "$(vpn_wg_ports_state_file)" 2>/dev/null)
+    if [ -n "${state}" ]; then
+        state_orig="${state%%|*}"
+        state_rest="${state#*|}"
+        state_applied="${state_rest%%|*}"
+        case "${state_rest}" in *'|'*) state_manual="${state_rest#*|}" ;; *) state_manual=1 ;; esac
+        case "${state_manual}" in 0|1) orig_manual="${state_manual}" ;; *) orig_manual=1 ;; esac
+        if [ "${state_orig}" != "${state}" ] && [ "${state_applied}" != "${state}" ] &&
+           [ "${cur_udp}" = "${state_applied}" ]; then
+            orig_udp="${state_orig}"
+        else
+            orig_udp="${cur_udp}"
+            orig_manual=1
+        fi
+    fi
     new_udp=$(vpn_wg_ports_for_spec "${spec}" "${cur_udp}") || {
         tui_error "Не удалось собрать список UDP-портов."
         return 2
@@ -240,11 +343,13 @@ vpn_wg_apply() {
             tui_error "Не удалось применить UDP-порты."
             return 1
         fi
-        vpn_wg_ports_state_save "${cur_udp}" "${new_udp}" || tui_warn "Не удалось сохранить исходные UDP-порты."
+        if ! vpn_wg_ports_state_save "${orig_udp}" "${new_udp}" "${orig_manual}"; then
+            tui_error "Не удалось сохранить UDP-порты для последующего восстановления."
+            zapret_set_ports "$(zapret_get_ports_tcp)" "${cur_udp}" || tui_error "Не удалось вернуть прежний список UDP-портов."
+            return 1
+        fi
     fi
 
-    opt=$(zapret_get_opt)
-    opt=$(vpn_wg_remove_profile "${opt}")
     new_opt=$(vpn_wg_add_profile "${opt}" "${spec}" "${mode}") || {
         tui_error "Не удалось собрать профиль."
         return 1
@@ -263,14 +368,14 @@ vpn_wg_disable() {
     if [ "${new_opt}" = "${opt}" ]; then
         tui_info "WireGuard-профиль не был включён."
     fi
-    if [ -z "${new_opt}" ]; then
-        tui_error "После удаления не осталось ни одной стратегии — отмена."
+    if ! vpn_wg_has_base_strategy "${new_opt}"; then
+        tui_error "После удаления не осталось базовой стратегии — сначала примените её, затем повторите отключение. Конфигурация сохранена."
         return 1
     fi
-    vpn_wg_ports_restore || tui_warn "Не удалось вернуть исходные UDP-порты."
     # Apply even when the profile was already absent: the restored UDP list must
     # reach the service via a restart.
     zapret_set_opt "${new_opt}" || return 1
+    vpn_wg_ports_restore || return 1
     z2m_transaction_commit
     tui_success "WireGuard-профиль удалён."
     return 0
