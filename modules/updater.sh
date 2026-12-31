@@ -62,6 +62,14 @@ vercmp() {
     [ -z "${suffix1}" ] && return 1
     [ -z "${suffix2}" ] && return 2
 
+    if [ "${suffix1%[0-9]}" != "$suffix1" ] && [ "${suffix2%[0-9]}" != "$suffix2" ]; then
+        local prefix
+        prefix=$(printf '%s' "$suffix1" | sed 's/[0-9]*$//')
+        if [ "$prefix" = "$(printf '%s' "$suffix2" | sed 's/[0-9]*$//')" ]; then
+            [ "${suffix1#"$prefix"}" -gt "${suffix2#"$prefix"}" ] && return 1
+            [ "${suffix1#"$prefix"}" -lt "${suffix2#"$prefix"}" ] && return 2
+        fi
+    fi
     if [ "$(printf '%s\n%s\n' "${suffix1}" "${suffix2}" | LC_ALL=C sort | head -n1)" = "${suffix1}" ]; then
         return 2
     fi
@@ -208,7 +216,7 @@ updater_download() {
         if curl -fsSL --retry 2 --retry-delay 1 \
             --proto '=https' --proto-redir '=https' \
             --connect-timeout 8 -m 60 "${url}" -o "${part}" 2>"${errfile}"; then
-            mv -f "${part}" "${dest}"
+            [ -s "$part" ] && mv -f "$part" "$dest" || return 1
             rm -f "${errfile}" 2>/dev/null
             return 0
         fi
@@ -216,7 +224,7 @@ updater_download() {
     fi
     if [ ! -s "${dest}" ] && command -v wget >/dev/null 2>&1; then
         if wget -q --timeout=30 -O "${part}" "${url}" 2>"${errfile}"; then
-            mv -f "${part}" "${dest}"
+            [ -s "$part" ] && mv -f "$part" "$dest" || return 1
             rm -f "${errfile}" 2>/dev/null
             return 0
         fi
@@ -238,15 +246,55 @@ updater_download_raw_tree() {
     mkdir -p "${dest}" || return 1
     printf '%s\n' "${manifest}" | while IFS= read -r path; do
         case "${path}" in ''|'#'*) continue ;; esac
-        mkdir -p "${dest}/$(dirname "${path}")" || exit 1
+        manager_path_valid "$path" || exit 1
+        mkdir -p "$dest/$(dirname "$path")" || exit 1
         curl -fsSL --proto '=https' --connect-timeout 8 -m 30 \
             "${raw}/${path}" -o "${dest}/${path}" 2>/dev/null || exit 1
     done || return 1
     [ -f "${dest}/zapret2-manager.sh" ]
 }
 
-# Run Zapret2 package upgrade
+updater_sha256() {
+    local actual
+    [ "${#2}" = 64 ] && [ -s "$1" ] || return 1
+    actual=$(sha256sum "$1") || return 1
+    [ "${actual%% *}" = "$2" ]
+}
+
+updater_verify_asset() {
+    local digest
+    case "$2" in ''|*[!A-Za-z0-9._+-]*) return 1 ;; esac
+    digest=$(jsonfilter -i "$1" -e "@.assets[@.name=\"$2\"].digest") || return 1
+    case "$digest" in
+        sha256:*) updater_sha256 "$3" "${digest#sha256:}" ;;
+        *) return 1 ;;
+    esac
+}
+
+updater_apk_key() {
+    # Pinned from the upstream v1.0.9 release. A key rotation needs explicit review.
+    local expected=484f670f1c3b12367d5a0648e065e3b6c0cb7fcb996fb05da08369ef0a9b8336
+    local dir="${2:-/etc/apk/keys}" name=zapret2-1andrevich.pub key
+    if [ -e "$dir/$name" ]; then
+        updater_sha256 "$dir/$name" "$expected"
+        return $?
+    fi
+    mkdir -p "$dir" || return 1
+    key=$(mktemp "$dir/.z2m-key.XXXXXX") || return 1
+    if updater_download "$1/$name" "$key" && updater_sha256 "$key" "$expected" &&
+        chmod 644 "$key" && ln "$key" "$dir/$name"; then
+        rm -f "$key"
+        return 0
+    fi
+    rm -f "$key"
+    return 1
+}
+
 zapret_run_update() {
+    z2m_with_lock zapret_update_locked "$@"
+}
+
+zapret_update_locked() (
     local target_ver="$1"
     local force="$2"
     local non_interactive="$3"
@@ -316,131 +364,85 @@ zapret_run_update() {
     # run_on_boot is what the package trusts; the postinst sets it back to 1,
     # so the user's autostart choice is captured and restored explicitly.
     zapret_is_enabled && service_was_enabled=1
-    cleanup_zapret_update() {
-        rm -rf "${tmp_dir}" 2>/dev/null
-    }
-    abort_zapret_update() {
-        cleanup_zapret_update
-        [ "${service_was_running}" -eq 1 ] && zapret_start >/dev/null 2>&1
-        trap - INT TERM
-        exit 130
-    }
-    trap abort_zapret_update INT TERM
-
-    local repo="${ZAPRET2_UPSTREAM_REPO:-1andrevich/zapret2-openwrt}"
-    local tag_clean="${target_ver#v}"
-    local tag_with_v="v${tag_clean}"
-    local pkg_downloaded=""
-    local matched_arch=""
-
-    tui_info "Поиск подходящего пакета в релизе ${tag_with_v}..."
-    for cand in ${ARCH_CANDIDATES}; do
-        local url1="https://github.com/${repo}/releases/download/${tag_with_v}/zapret2_${cand}.${SYSTEM_PKG_EXT}"
-        local url2="https://github.com/${repo}/releases/download/${tag_clean}/zapret2_${cand}.${SYSTEM_PKG_EXT}"
-        local target_file="${tmp_dir}/zapret2.${SYSTEM_PKG_EXT}"
-
-        if updater_download "${url1}" "${target_file}" || updater_download "${url2}" "${target_file}"; then
-            local fsz
-            fsz=$(wc -c < "${target_file}" 2>/dev/null || echo 0)
-            if [ "${fsz}" -gt 20000 ]; then
-                pkg_downloaded="${target_file}"
-                matched_arch="${cand}"
-                tui_success "Загружен пакет zapret2_${matched_arch}.${SYSTEM_PKG_EXT} (${fsz} байт)"
-                break
-            fi
+    local repo="$ZAPRET2_UPSTREAM_REPO" tag tag_clean="${target_ver#v}"
+    local release="" metadata="$tmp_dir/release.json" snapshot="" asset cand
+    local pkg_downloaded="$tmp_dir/zapret2.$SYSTEM_PKG_EXT"
+    local luci_pkg="$tmp_dir/luci-app-zapret2.$SYSTEM_PKG_EXT"
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    trap '
+        trap "" INT TERM HUP
+        if [ -n "$snapshot" ]; then zapret_restore_config "$snapshot" || :; fi
+        rm -r "$tmp_dir"
+    ' EXIT
+    case "$tag_clean" in ''|*[!A-Za-z0-9._+-]*) exit 1 ;; esac
+    command -v sha256sum >/dev/null 2>&1 || { tui_error "Нет sha256sum. Установка отменена."; exit 1; }
+    if [ "$SYSTEM_PKG_MGR" = opkg ] && ! command -v jsonfilter >/dev/null 2>&1; then
+        tui_error "Для сверки IPK с релизом GitHub нужен jsonfilter."
+        exit 1
+    fi
+    for tag in "v$tag_clean" "$tag_clean"; do
+        if [ "$SYSTEM_PKG_MGR" = opkg ]; then
+            updater_download "https://api.github.com/repos/$repo/releases/tags/$tag" "$metadata" || continue
         fi
-        rm -f "${target_file}" 2>/dev/null
+        for cand in $ARCH_CANDIDATES; do
+            asset="zapret2_$cand.$SYSTEM_PKG_EXT"
+            release="https://github.com/$repo/releases/download/$tag"
+            if updater_download "$release/$asset" "$pkg_downloaded"; then break 2; fi
+        done
     done
-
-    if [ -z "${pkg_downloaded}" ] || [ ! -s "${pkg_downloaded}" ]; then
-        tui_error "Не удалось скачать пакет Zapret2 для архитектуры ${SYSTEM_ARCH}."
-        cleanup_zapret_update
-        trap - INT TERM
-        return 1
+    if [ ! -s "$pkg_downloaded" ]; then
+        tui_error "Пакет или данные релиза для $SYSTEM_ARCH недоступны."
+        exit 1
     fi
-
-    # Загрузка luci-app-zapret2 (при наличии интерфейса LuCI)
-    local luci_pkg="${tmp_dir}/luci-app-zapret2.${SYSTEM_PKG_EXT}"
-    local luci_url1="https://github.com/${repo}/releases/download/${tag_with_v}/luci-app-zapret2.${SYSTEM_PKG_EXT}"
-    local luci_url2="https://github.com/${repo}/releases/download/${tag_clean}/luci-app-zapret2.${SYSTEM_PKG_EXT}"
-    if updater_download "${luci_url1}" "${luci_pkg}" || updater_download "${luci_url2}" "${luci_pkg}"; then
-        tui_info "Загружен вспомогательный интерфейс luci-app-zapret2.${SYSTEM_PKG_EXT}"
-    fi
-
-    # Остановка текущей службы перед установкой
-    tui_info "Остановка службы Zapret2 перед обновлением бинарных файлов..."
-    if [ "${service_was_running}" -eq 1 ] && ! zapret_stop; then
-        tui_error "Не удалось остановить Zapret2 перед обновлением."
-        cleanup_zapret_update
-        trap - INT TERM
-        return 1
-    fi
-
-    tui_info "Установка пакета через ${SYSTEM_PKG_MGR}..."
-    if [ "${SYSTEM_PKG_MGR}" = "apk" ]; then
-        mkdir -p /etc/apk/keys 2>/dev/null
-        local key_url="https://github.com/${repo}/releases/download/${tag_with_v}/zapret2-1andrevich.pub"
-        local key_file="${tmp_dir}/zapret2-1andrevich.pub"
-        if updater_download "${key_url}" "${key_file}"; then
-            cp -f "${key_file}" /etc/apk/keys/zapret2-1andrevich.pub
-            chmod 644 /etc/apk/keys/zapret2-1andrevich.pub 2>/dev/null
-        elif [ ! -s /etc/apk/keys/zapret2-1andrevich.pub ]; then
-            tui_error "Не удалось получить ключ подписи APK. Обновление отменено."
-            [ "${service_was_running}" -eq 1 ] && zapret_start >/dev/null 2>&1
-            cleanup_zapret_update
-            trap - INT TERM
-            return 1
-        else
-            tui_warn "Не удалось загрузить новый ключ подписи APK; используется сохраненный."
-        fi
-
-        if [ -s "${luci_pkg}" ]; then
-            if ! apk add --upgrade --force-non-repository "${pkg_downloaded}" "${luci_pkg}"; then
-                tui_error "apk не смог установить пакет Zapret2."
-                [ "${service_was_running}" -eq 1 ] && zapret_start >/dev/null 2>&1
-                cleanup_zapret_update; trap - INT TERM; return 1
-            fi
-        else
-            if ! apk add --upgrade --force-non-repository "${pkg_downloaded}"; then
-                tui_error "apk не смог установить пакет Zapret2."
-                [ "${service_was_running}" -eq 1 ] && zapret_start >/dev/null 2>&1
-                cleanup_zapret_update; trap - INT TERM; return 1
-            fi
-        fi
+    if [ "$SYSTEM_PKG_MGR" = opkg ]; then
+        updater_verify_asset "$metadata" "$asset" "$pkg_downloaded" || {
+            tui_error "Не удалось подтвердить SHA-256 пакета $asset. Установка отменена."
+            exit 1
+        }
     else
-        # opkg
-        opkg update >/dev/null 2>&1
-        if [ -s "${luci_pkg}" ]; then
-            if ! opkg install --force-reinstall "${pkg_downloaded}" "${luci_pkg}"; then
-                tui_error "opkg не смог установить пакет Zapret2."
-                [ "${service_was_running}" -eq 1 ] && zapret_start >/dev/null 2>&1
-                cleanup_zapret_update; trap - INT TERM; return 1
-            fi
-        else
-            if ! opkg install --force-reinstall "${pkg_downloaded}"; then
-                tui_error "opkg не смог установить пакет Zapret2."
-                [ "${service_was_running}" -eq 1 ] && zapret_start >/dev/null 2>&1
-                cleanup_zapret_update; trap - INT TERM; return 1
-            fi
+        updater_apk_key "$release" || { tui_error "Ключ APK не соответствует доверенному отпечатку или недоступен."; exit 1; }
+    fi
+    set -- "$pkg_downloaded"
+    if updater_download "$release/${luci_pkg##*/}" "$luci_pkg"; then
+        if [ "$SYSTEM_PKG_MGR" = opkg ]; then
+            updater_verify_asset "$metadata" "${luci_pkg##*/}" "$luci_pkg" || {
+                tui_error "Не удалось подтвердить SHA-256 пакета LuCI."
+                exit 1
+            }
         fi
+        set -- "$@" "$luci_pkg"
+    fi
+
+    zapret_repair_config || exit 1
+    if [ -f "$UCI_CONFIG" ] || [ -f "$ZAPRET2_CONFIG" ]; then
+        snapshot=$(zapret_backup_config) || exit 1
+    elif [ "$service_was_running" = 1 ]; then
+        tui_error "Нельзя сохранить настройки работающей службы. Обновление отменено."
+        exit 1
+    else
+        service_was_enabled=1
+    fi
+    if [ "$service_was_running" = 1 ]; then zapret_stop || exit 1; fi
+    tui_info "Установка $asset через $SYSTEM_PKG_MGR..."
+    if [ "$SYSTEM_PKG_MGR" = apk ]; then
+        apk add --upgrade --force-non-repository "$@" || exit 1
+    else
+        opkg update >/dev/null 2>&1
+        opkg install --force-reinstall "$@" || exit 1
     fi
 
     # Восстановление интеграций Zapret2-Manager
     tui_info "Синхронизация компонентов и скриптов Zapret2-Manager..."
-    zapret_sync_fake_blobs
-    zapret_sync_hostlists 0
-    zapret_repair_config
-
-    if [ -f "${ZAPRET2_SYNC}" ]; then
-        "${ZAPRET2_SYNC}" >/dev/null 2>&1
-    fi
-    if [ -f "${ZAPRET2_INIT}" ]; then
-        if [ "${service_was_enabled}" -eq 1 ]; then
-            zapret_set_enabled 1
-            "${ZAPRET2_INIT}" enable >/dev/null 2>&1
+    zapret_repair_config && zapret_sync_fake_blobs && zapret_sync_hostlists 0 || exit 1
+    if [ -f "$ZAPRET2_SYNC" ]; then "$ZAPRET2_SYNC" >/dev/null 2>&1 || exit 1; fi
+    if [ -f "$ZAPRET2_INIT" ]; then
+        zapret_set_enabled "$service_was_enabled" || exit 1
+        if [ "$service_was_enabled" = 1 ]; then
+            "$ZAPRET2_INIT" enable >/dev/null 2>&1 || exit 1
         else
-            zapret_set_enabled 0
-            "${ZAPRET2_INIT}" disable >/dev/null 2>&1
+            "$ZAPRET2_INIT" disable >/dev/null 2>&1 || exit 1
         fi
     fi
 
@@ -448,22 +450,16 @@ zapret_run_update() {
         tui_info "Запуск обновленной службы Zapret2..."
         if ! zapret_restart; then
             tui_error "Пакет установлен, но обновлённую службу не удалось запустить."
-            cleanup_zapret_update
-            trap - INT TERM
             return 1
         fi
     else
         if zapret_is_running && ! zapret_stop; then
             tui_error "Не удалось восстановить остановленное состояние службы после обновления."
-            cleanup_zapret_update
-            trap - INT TERM
             return 1
         fi
         tui_info "До обновления служба была остановлена; её состояние сохранено."
     fi
 
-    cleanup_zapret_update
-    trap - INT TERM
 
     local new_installed_ver
     new_installed_ver=$(zapret_get_installed_version)
@@ -492,9 +488,79 @@ zapret_run_update() {
         return 1
     fi
 
-    [ "${non_interactive}" != "1" ] && tui_pause
-    return 0
+    if [ -n "$snapshot" ]; then
+        local done_snapshot="$snapshot"
+        snapshot=""
+        rm -r "$done_snapshot"
+    fi
+    [ "$non_interactive" != "1" ] && tui_pause
+    exit 0
+)
+
+manager_path_valid() {
+    case "/$1/" in *//*|*/../*|*/./*|*[!A-Za-z0-9._/-]*) return 1 ;; esac
 }
+
+# Both the installer and the updater keep the live tree until all checks pass.
+manager_deploy() (
+    local src="$1" target="${2:-/opt/zapret2-manager}" bin="${3:-/usr/bin}"
+    local stage wrappers="" path cmd swapped=0 installed=0
+    [ -s "$src/MANIFEST" ] && [ -d "$bin" ] && [ ! -L "$target" ] || exit 1
+    mkdir -p "${target%/*}" || exit 1
+    stage=$(mktemp -d "$target.stage.XXXXXX") || exit 1
+    trap 'exit 1' INT TERM HUP
+    trap '
+        trap "" INT TERM HUP
+        if [ "$installed" = 0 ] && [ "$swapped" = 1 ]; then
+            if [ -d "$target" ] && [ ! -e "$stage/new" ]; then
+                mv "$target" "$stage/new" || exit 1
+            fi
+            if [ -d "$stage/old" ]; then
+                mv "$stage/old" "$target" || { tui_error "Сохранена прежняя версия в $stage/old"; exit 1; }
+            fi
+            for cmd in z2m zsm; do
+                if [ -e "$wrappers/old-$cmd" ] || [ -L "$wrappers/old-$cmd" ]; then
+                    mv -f "$wrappers/old-$cmd" "$bin/$cmd" || exit 1
+                elif [ ! -e "$wrappers/$cmd" ]; then
+                    rm -f "$bin/$cmd"
+                fi
+            done
+        fi
+        rm -r "$stage"
+        [ -z "$wrappers" ] || rm -r "$wrappers"
+    ' EXIT
+    mkdir "$stage/new" || exit 1
+    while IFS= read -r path || [ -n "$path" ]; do
+        case "$path" in ""|"#"*) continue ;; esac
+        manager_path_valid "$path" && [ -f "$src/$path" ] && [ ! -L "$src/$path" ] || exit 1
+        case "$path" in */*) mkdir -p "$stage/new/${path%/*}" || exit 1 ;; esac
+        case "$path" in
+            *.sh)
+                sed 's/\r$//' "$src/$path" > "$stage/new/$path" &&
+                    sh -n "$stage/new/$path" && chmod 755 "$stage/new/$path" || exit 1 ;;
+            *) cp "$src/$path" "$stage/new/$path" || exit 1 ;;
+        esac
+    done < "$src/MANIFEST"
+    [ -s "$stage/new/core/config.sh" ] &&
+        sh "$stage/new/zapret2-manager.sh" --help >/dev/null || exit 1
+    wrappers=$(mktemp -d "$bin/.z2m.XXXXXX") || exit 1
+    for cmd in z2m zsm; do
+        [ ! -d "$bin/$cmd" ] || exit 1
+        printf '#!/bin/sh\nexec /bin/sh "%s/zapret2-manager.sh" "$@"\n' "$target" > "$wrappers/$cmd" &&
+            chmod 755 "$wrappers/$cmd" || exit 1
+        if [ -e "$bin/$cmd" ] || [ -L "$bin/$cmd" ]; then
+            cp -Pp "$bin/$cmd" "$wrappers/old-$cmd" || exit 1
+        fi
+    done
+    swapped=1
+    if [ -d "$target" ]; then mv "$target" "$stage/old" || exit 1; fi
+    mv "$stage/new" "$target" || exit 1
+    for cmd in z2m zsm; do
+        mv -f "$wrappers/$cmd" "$bin/$cmd" && "$bin/$cmd" --help >/dev/null || exit 1
+    done
+    installed=1
+    exit 0
+)
 
 # Self-update Zapret2-Manager from GitHub repository (Floorys/Z2-Manager)
 run_self_update() {
@@ -504,6 +570,14 @@ run_self_update() {
         shift
     fi
 
+    z2m_with_lock manager_update_locked || return 1
+    if [ "$no_exec" = 0 ] && [ "${Z2M_NONINTERACTIVE:-0}" != 1 ]; then
+        exec /bin/sh /opt/zapret2-manager/zapret2-manager.sh "$@"
+    fi
+    return 0
+}
+
+manager_update_locked() {
     tui_banner
     tui_header "Обновление Zapret2-Manager"
     local repo="${Z2M_GITHUB_REPO:-Floorys/Z2-Manager}"
@@ -559,125 +633,21 @@ run_self_update() {
     fi
 
     # Never replace the running installation with syntactically broken scripts.
-    local script_list="${tmp_dir}/scripts.list" syntax_failed=0
-    find "${src_folder}" -type f -name '*.sh' > "${script_list}" 2>/dev/null
-    while IFS= read -r script_file; do
-        if ! sh -n "${script_file}"; then
-            tui_error "Загруженное обновление содержит ошибку синтаксиса: ${script_file##*/}"
-            syntax_failed=1
-            break
-        fi
-    done < "${script_list}"
-    if [ "${syntax_failed}" -eq 1 ]; then
-        rm -rf "${tmp_tar}" "${tmp_dir}" 2>/dev/null
+    if ! manager_deploy "$src_folder"; then
+        tui_error "Не удалось установить и проверить менеджер."
+        rm -rf "$tmp_tar" "$tmp_dir"
         return 1
     fi
-
-    tui_info "Установка файлов в /opt/zapret2-manager..."
-    local stage_dir="/opt/zapret2-manager.new.$$"
-    local old_dir="/opt/zapret2-manager.old.$$"
-    local swap_complete=0
-    rollback_self_update() {
-        if [ -d "${old_dir}" ]; then
-            rm -rf /opt/zapret2-manager 2>/dev/null
-            mv "${old_dir}" /opt/zapret2-manager 2>/dev/null
-        elif [ "${swap_complete}" -eq 1 ]; then
-            rm -rf /opt/zapret2-manager 2>/dev/null
-        fi
-        rm -rf "${stage_dir}" "${tmp_tar}" "${tmp_dir}" 2>/dev/null
-        trap - INT TERM
-    }
-    abort_self_update() {
-        if [ "${swap_complete}" -eq 0 ]; then
-            rollback_self_update
-        else
-            rm -rf "${old_dir}" "${stage_dir}" "${tmp_tar}" "${tmp_dir}" 2>/dev/null
-            trap - INT TERM
-        fi
-        exit 130
-    }
-    trap abort_self_update INT TERM
-    rm -rf "${stage_dir}" "${old_dir}" 2>/dev/null
-    if ! mkdir -p "${stage_dir}"; then
-        tui_error "Не удалось создать staging-каталог."
-        trap - INT TERM
-        rm -rf "${tmp_tar}" "${tmp_dir}" 2>/dev/null
-        return 1
-    fi
-    if ! cp -rf "${src_folder}/." "${stage_dir}/"; then
-        tui_error "Не удалось скопировать файлы обновления."
-        rm -rf "${stage_dir}" "${tmp_tar}" "${tmp_dir}" 2>/dev/null
-        trap - INT TERM
-        return 1
-    fi
-    find "${stage_dir}" -name "*.sh" -exec sed -i 's/\r$//' {} + 2>/dev/null
-    chmod +x "${stage_dir}"/*.sh "${stage_dir}"/core/*.sh "${stage_dir}"/modules/*.sh \
-        "${stage_dir}"/strategies/*.sh "${stage_dir}"/templates/*.sh 2>/dev/null
-
-    if [ -d /opt/zapret2-manager ]; then
-        mv /opt/zapret2-manager "${old_dir}" || {
-            tui_error "Не удалось подготовить текущую установку к замене."
-            rm -rf "${stage_dir}" "${tmp_tar}" "${tmp_dir}" 2>/dev/null
-            trap - INT TERM
-            return 1
-        }
-    fi
-    if ! mv "${stage_dir}" /opt/zapret2-manager; then
-        tui_error "Не удалось активировать новую версию; выполняется откат."
-        [ -d "${old_dir}" ] && mv "${old_dir}" /opt/zapret2-manager 2>/dev/null
-        rm -rf "${stage_dir}" "${tmp_tar}" "${tmp_dir}" 2>/dev/null
-        trap - INT TERM
-        return 1
-    fi
-    swap_complete=1
-
-    # Обновление команд z2m и zsm
-    local z2m_wrapper="/usr/bin/.z2m.$$" zsm_wrapper="/usr/bin/.zsm.$$"
-    if ! cat << 'EOF' > "${z2m_wrapper}"
-#!/bin/sh
-exec /bin/sh /opt/zapret2-manager/zapret2-manager.sh "$@"
-EOF
-    then
-        tui_error "Не удалось обновить команду /usr/bin/z2m; выполняется откат."
-        rollback_self_update
-        return 1
-    fi
-
-    if ! cat << 'EOF' > "${zsm_wrapper}"
-#!/bin/sh
-exec /bin/sh /opt/zapret2-manager/zapret2-manager.sh "$@"
-EOF
-    then
-        tui_error "Не удалось обновить команду /usr/bin/zsm; выполняется откат."
-        rm -f "${z2m_wrapper}" "${zsm_wrapper}" 2>/dev/null
-        rollback_self_update
-        return 1
-    fi
-    if ! chmod +x "${z2m_wrapper}" "${zsm_wrapper}" 2>/dev/null || \
-       ! mv -f "${z2m_wrapper}" /usr/bin/z2m || \
-       ! mv -f "${zsm_wrapper}" /usr/bin/zsm; then
-        tui_error "Не удалось атомарно обновить команды z2m/zsm; выполняется откат."
-        rm -f "${z2m_wrapper}" "${zsm_wrapper}" 2>/dev/null
-        rollback_self_update
-        return 1
-    fi
-
-    # Self-update changes only manager files. User strategies, ports, hostlists
-    # and custom.d scripts are deliberately left untouched.
-    rm -rf "${old_dir}" "${tmp_tar}" "${tmp_dir}" 2>/dev/null
-    trap - INT TERM
-    tui_success "Zapret2-Manager успешно обновлен!"
-    if [ "${no_exec}" -eq 1 ] || [ "${Z2M_NONINTERACTIVE:-0}" = "1" ]; then
-        return 0
-    fi
-    echo ""
-    tui_info "Перезапуск интерфейса менеджера..."
-    sleep 1
-    exec /bin/sh /opt/zapret2-manager/zapret2-manager.sh "$@"
+    rm -rf "$tmp_tar" "$tmp_dir"
+    tui_success "Zapret2-Manager успешно обновлён."
+    return 0
 }
 
-# Combined update: update Zapret2 and then update Zapret2-Manager
 run_update_all() {
+    z2m_with_lock update_all_locked
+}
+
+update_all_locked() {
     tui_banner
     tui_header "Полное обновление: Zapret2 + Zapret2-Manager"
     tui_info "Шаг 1 из 2: Обновление пакета Zapret2..."

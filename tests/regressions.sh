@@ -821,7 +821,7 @@ autoselect_fast_shortlist_and_domain_report() (
     printf 'www.youtube.com 1\nwww.youtube.com 1\ngateway.discord.gg 0\n' > "${report}"
     out=$(autoselect_print_domain_report "${report}" 'www.youtube.com gateway.discord.gg')
     echo "${out}" | grep -q 'www.youtube.com.*OK (2/2)' || return 1
-    echo "${out}" | grep -q 'gateway.discord.gg.*Блок (0/1)'
+    echo "${out}" | grep -q 'gateway.discord.gg.*Нет ответа (0/1)'
 )
 check "autoselect shortlists by fast score and reports per-domain results" autoselect_fast_shortlist_and_domain_report
 
@@ -1720,3 +1720,69 @@ probe_error_labels() (
     [ "$(probe_dpi_verdict example.org)" = TLS ]
 )
 check "timeout and TLS errors do not claim a specific cause" probe_error_labels
+
+deploy_failure_preserves_working_copy() (
+    fixture
+    local src="$CASE_DIR/release" live="$CASE_DIR/manager" bin="$CASE_DIR/bin"
+    mkdir -p "$src/core" "$live" "$bin"
+    printf 'MANIFEST\ncore/config.sh\nzapret2-manager.sh\n' > "$src/MANIFEST"
+    echo 'version=2' > "$src/core/config.sh"
+    echo original > "$live/version"
+    echo previous > "$bin/z2m"
+    echo 'if' > "$src/zapret2-manager.sh"
+    ! manager_deploy "$src" "$live" "$bin" 2>/dev/null || return 1
+    [ "$(cat "$live/version")" = original ] && [ "$(cat "$bin/z2m")" = previous ] || return 1
+    # Fail verification after the swap, while one wrapper is already new.
+    printf 'case "$0" in */manager/*) exit 1 ;; esac\n' > "$src/zapret2-manager.sh"
+    ! manager_deploy "$src" "$live" "$bin" || return 1
+    [ "$(cat "$live/version")" = original ] && [ "$(cat "$bin/z2m")" = previous ] &&
+        [ ! -e "$bin/zsm" ] || return 1
+    echo 'echo new' > "$src/zapret2-manager.sh"
+    manager_deploy "$src" "$live" "$bin" &&
+        [ "$("$bin/z2m" --help)" = new ] && [ "$("$bin/zsm" --help)" = new ]
+)
+check "staging and wrapper failures preserve the previous manager" deploy_failure_preserves_working_copy
+
+verify_release_assets() (
+    fixture
+    local pkg="$CASE_DIR/file.ipk" expected
+    printf package > "$pkg"
+    expected=$(sha256sum "$pkg")
+    jsonfilter() { [ "$4" = '@.assets[@.name="file.ipk"].digest' ] && echo "sha256:${expected%% *}"; }
+    updater_verify_asset dummy file.ipk "$pkg" || return 1
+    echo changed >> "$pkg"
+    ! updater_verify_asset dummy file.ipk "$pkg" || return 1
+    echo local > "$CASE_DIR/zapret2-1andrevich.pub"
+    ! updater_apk_key dummy "$CASE_DIR" &&
+        [ "$(cat "$CASE_DIR/zapret2-1andrevich.pub")" = local ] &&
+        ! manager_path_valid '../invalid' && ! manager_path_valid '/absolute'
+)
+check "mismatched release data and unexpected signing keys fail closed" verify_release_assets
+
+update_failure_rolls_back() (
+    fixture
+    zapret_get_installed_version() { echo 1.0; }
+    zapret_detect_system_arch() { SYSTEM_PKG_MGR=opkg SYSTEM_PKG_EXT=ipk SYSTEM_ARCH=test ARCH_CANDIDATES=test; }
+    updater_download() { printf package > "$2"; }
+    jsonfilter() {
+        local digest
+        digest=$(printf package | sha256sum)
+        echo "sha256:${digest%% *}"
+    }
+    opkg() {
+        [ "$1" = install ] || return 0
+        echo changed > "$ZAPRET2_CONFIG"
+        : > "$CASE_DIR/attempted"
+        return 1
+    }
+    ! zapret_run_update 2.0 0 1 >/dev/null 2>&1 &&
+        [ -f "$CASE_DIR/attempted" ] && cmp -s "$CASE_DIR/original" "$ZAPRET2_CONFIG" &&
+        [ "$(cat "$CASE_DIR/status")" = running ]
+)
+check "failed package installation restores settings and service" update_failure_rolls_back
+
+update_rc_numeric() (
+    vercmp 1.0.6-rc10 1.0.6-rc2
+    [ "$?" = 1 ]
+)
+check "prerelease sequence numbers are compared numerically" update_rc_numeric
