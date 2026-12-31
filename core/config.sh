@@ -5,12 +5,10 @@
 # ==============================================================================
 
 Z2M_VERSION="1.5.1"
-Z2M_APP_NAME="Zapret2-Manager"
 Z2M_GITHUB_REPO="Floorys/Z2-Manager"
 
 # Upstream Zapret2 Repository (OpenWrt packages by 1andrevich)
 ZAPRET2_UPSTREAM_REPO="1andrevich/zapret2-openwrt"
-ZAPRET2_UPSTREAM_URL="https://github.com/1andrevich/zapret2-openwrt"
 
 # ANSI Colors for TUI
 NC="\033[0m"
@@ -75,7 +73,6 @@ fi
 export Z2M_DIR
 
 Z2M_TMP="/tmp/zapret2-manager"
-Z2M_LOG_FILE="${Z2M_TMP}/z2m.log"
 
 # Create writable runtime state only for operations that actually need it.
 # Read-only commands such as --help and --status must have no filesystem side effects.

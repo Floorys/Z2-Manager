@@ -79,6 +79,8 @@ probe_curl_request() {
     if [ "$#" -gt 0 ] && [ -z "$1" ]; then shift; fi
     local max_t=$(( timeout + 1 ))
 
+    PROBE_CURL_EXIT=1
+    PROBE_BLOCK_PAGE=0
     z2m_prepare_runtime || return 1
     local hdr_file body_file
     hdr_file=$(mktemp "${Z2M_TMP}/curl_hdr.XXXXXX")
@@ -94,14 +96,14 @@ probe_curl_request() {
     [ -z "${CURL_INTERFACE:-}" ] || set -- "$@" --interface "${CURL_INTERFACE}"
     http_code=$(curl -sS -L --proto '=https' --proto-redir '=https' \
         --connect-timeout "${timeout}" -m "${max_t}" -A "${BROWSER_UA}" \
-        "$@" --range 0-8191 -D "${hdr_file}" -o "${body_file}" \
+        "$@" --range 0-8191 --max-filesize 1048576 -D "${hdr_file}" -o "${body_file}" \
         -w "%{http_code}" "https://${host}:${port}/" 2>/dev/null)
     local curl_exit=$?
     if [ "${curl_exit}" -eq 2 ]; then
         # Minimal OpenWrt curl without --proto support: retry without proto restrictions
         http_code=$(curl -sS -L \
             --connect-timeout "${timeout}" -m "${max_t}" -A "${BROWSER_UA}" \
-            "$@" --range 0-8191 -D "${hdr_file}" -o "${body_file}" \
+            "$@" --range 0-8191 --max-filesize 1048576 -D "${hdr_file}" -o "${body_file}" \
             -w "%{http_code}" "https://${host}:${port}/" 2>/dev/null)
         curl_exit=$?
     fi
@@ -119,13 +121,15 @@ probe_curl_request() {
         loc=$(grep -i "^Location:" "${hdr_file}" 2>/dev/null | tr -d '\r\n')
         if [ -n "${loc}" ]; then
             if echo "${loc}" | grep -q -i -E "${BLOCK_MARKERS}"; then
+                PROBE_BLOCK_PAGE=1
                 rm -f "${hdr_file}" "${body_file}" 2>/dev/null
                 return 1
             fi
         fi
     fi
     # Some ISP block pages return HTTP 200 and do not redirect.
-    if [ -s "${body_file}" ] && grep -q -i -E "${BLOCK_MARKERS}" "${body_file}" 2>/dev/null; then
+    if [ "$http_code" = 451 ] || { [ -s "$body_file" ] && grep -qiE "$BLOCK_MARKERS" "$body_file" 2>/dev/null; }; then
+        PROBE_BLOCK_PAGE=1
         rm -f "${hdr_file}" "${body_file}" 2>/dev/null
         return 1
     fi
@@ -190,21 +194,26 @@ probe_http_reach() {
 
 # Probe every host in $1 (timeout $2) and print "<host> <1|0>" lines.
 # Optional $3 selects the probe type: "http" (default) or "tls12".
+probe_job_limit() {
+    local limit="${Z2M_PROBE_MAX_JOBS:-6}" mem_kb
+    case "$limit" in ''|0*|*[!0-9]*) limit=1 ;; esac
+    if [ "${Z2M_PROBE_PARALLEL:-1}" != 1 ]; then
+        limit=1
+    elif [ -r /proc/meminfo ]; then
+        mem_kb=$(awk '/MemTotal/ {print $2; exit}' /proc/meminfo 2>/dev/null)
+        [ -z "$mem_kb" ] || [ "$mem_kb" -ge 120000 ] || limit=1
+    fi
+    echo "$limit"
+}
+
 probe_hosts_map() {
     local hosts="$1"
     local timeout="${2:-${Z2M_PROBE_TIMEOUT:-2}}"
     local mode="${3:-http}"
     local h i=0 passed ok dir="" pids="" p
-    local max_jobs="${Z2M_PROBE_MAX_JOBS:-3}" running=0
-    local use_parallel="${Z2M_PROBE_PARALLEL:-1}"
-
-    if [ "${use_parallel}" = "1" ] && [ -r /proc/meminfo ]; then
-        local mem_kb
-        mem_kb=$(awk '/MemTotal/ {print $2; exit}' /proc/meminfo 2>/dev/null)
-        [ -n "${mem_kb}" ] && [ "${mem_kb}" -lt 120000 ] && use_parallel=0
-    fi
-
-    if [ "${use_parallel}" = "1" ]; then
+    local max_jobs running=0
+    max_jobs=$(probe_job_limit)
+    if [ "$max_jobs" -gt 1 ]; then
         z2m_prepare_runtime 2>/dev/null
         dir=$(mktemp -d "${Z2M_TMP}/probe.XXXXXX" 2>/dev/null) || dir=""
     fi
@@ -315,9 +324,9 @@ probe_youtube_video() {
 
     # Partial GET only: the probe must not download more than the gate needs.
     stats=$(curl -sS -L -m "${Z2M_VIDEO_TIMEOUT}" -A "${BROWSER_UA}" "$@" \
-        --range "0-$(( Z2M_VIDEO_BYTES - 1 ))" -o /dev/null \
+        --range "0-$(( Z2M_VIDEO_BYTES - 1 ))" --max-filesize "$Z2M_VIDEO_BYTES" -o /dev/null \
         -w '%{http_code} %{size_download} %{speed_download}' \
-        "${url}" 2>/dev/null)
+        "$url" 2>/dev/null) || { echo "0 0 0"; return 1; }
     local code bytes kbps
     code=$(printf '%s\n' "${stats}" | awk '{print int($1) + 0}')
     bytes=$(printf '%s\n' "${stats}" | awk '{print int($2) + 0}')
@@ -337,51 +346,31 @@ probe_youtube_video() {
 
 # Probe two host lists concurrently; prints two "weighted" result lines
 # (first line for list $1, second line for list $2).
-probe_lists2() {
-    local a="$1" b="$2" timeout="${3:-${Z2M_PROBE_TIMEOUT:-2}}"
-    local dir pa pb
-    z2m_prepare_runtime 2>/dev/null
-    dir=$(mktemp -d "${Z2M_TMP}/probe2.XXXXXX" 2>/dev/null)
-    if [ -z "${dir}" ]; then
-        probe_host_list "${a}" "${timeout}"
-        probe_host_list "${b}" "${timeout}"
-        return 0
+probe_pair() {
+    local measure="$1" a="$2" b="$3" timeout="${4:-$Z2M_PROBE_TIMEOUT}"
+    local limit dir="" pa pb
+    limit=$(probe_job_limit)
+    if [ "$limit" -gt 1 ] && z2m_prepare_runtime; then
+        dir=$(mktemp -d "$Z2M_TMP/probe2.XXXXXX" 2>/dev/null) || dir=""
     fi
-    probe_host_list "${a}" "${timeout}" > "${dir}/a" &
+    if [ -z "$dir" ]; then
+        "$measure" "$a" "$timeout"
+        "$measure" "$b" "$timeout"
+        return $?
+    fi
+    Z2M_PROBE_MAX_JOBS=$(( (limit+1)/2 )) "$measure" "$a" "$timeout" > "$dir/a" &
     pa=$!
-    probe_host_list "${b}" "${timeout}" > "${dir}/b" &
+    Z2M_PROBE_MAX_JOBS=$(( limit/2 )) "$measure" "$b" "$timeout" > "$dir/b" &
     pb=$!
-    wait "${pa}" 2>/dev/null
-    wait "${pb}" 2>/dev/null
-    cat "${dir}/a" "${dir}/b"
-    rm -rf "${dir}"
-    return 0
+    wait "$pa" 2>/dev/null
+    wait "$pb" 2>/dev/null
+    cat "$dir/a" "$dir/b"
+    rm -r "$dir"
 }
 
-# Same as probe_lists2 but prints two "<passed> <total>" lines.
-probe_counts2() {
-    local a="$1" b="$2" timeout="${3:-${Z2M_PROBE_TIMEOUT:-2}}"
-    local dir pa pb
-    z2m_prepare_runtime 2>/dev/null
-    dir=$(mktemp -d "${Z2M_TMP}/probe2.XXXXXX" 2>/dev/null)
-    if [ -z "${dir}" ]; then
-        probe_hosts_count "${a}" "${timeout}"
-        probe_hosts_count "${b}" "${timeout}"
-        return 0
-    fi
-    probe_hosts_count "${a}" "${timeout}" > "${dir}/a" &
-    pa=$!
-    probe_hosts_count "${b}" "${timeout}" > "${dir}/b" &
-    pb=$!
-    wait "${pa}" 2>/dev/null
-    wait "${pb}" 2>/dev/null
-    cat "${dir}/a" "${dir}/b"
-    rm -rf "${dir}"
-    return 0
-}
+probe_lists2() { probe_pair probe_host_list "$@"; }
+probe_counts2() { probe_pair probe_hosts_count "$@"; }
 
-# DPI Signature Probe: determines if DPI is actively blocking host by SNI
-# Returns: "Clean", "Reset", "Freeze", "DNSError", or "NoConnection"
 probe_dpi_verdict() {
     local host="$1"
     local port="${2:-443}"
@@ -390,7 +379,7 @@ probe_dpi_verdict() {
         if probe_fast_tls "${host}" "${port}" 3; then
             echo "Clean"
         else
-            echo "Blocked"
+            echo "Unavailable"
         fi
         return 0
     fi
@@ -409,21 +398,15 @@ probe_dpi_verdict() {
         echo "Clean"
         return 0
     fi
-    case "${PROBE_CURL_EXIT}" in
-        35|52|56)
-            echo "Reset"
-            ;;
-        28)
-            echo "Freeze"
-            ;;
-        6)
-            echo "DNSError"
-            ;;
-        7)
-            echo "NoConnection"
-            ;;
+    case "$PROBE_CURL_EXIT" in
+        35) echo TLS ;;
+        52|56) echo Receive ;;
+        28) echo Timeout ;;
+        6) echo DNSError ;;
+        7) echo NoConnection ;;
+        63) echo TooLarge ;;
         *)
-            echo "Blocked"
-            ;;
+            if [ "${PROBE_BLOCK_PAGE:-0}" = 1 ]; then echo Blocked
+            else echo Unavailable; fi ;;
     esac
 }

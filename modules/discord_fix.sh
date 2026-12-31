@@ -38,12 +38,11 @@ discord_fix_set_custom() {
         fi
         uci commit zapret2 || return 1
     fi
-    if [ -f "${ZAPRET2_CONFIG}" ]; then
-        tmp=$(mktemp "${Z2M_TMP}/custom_cfg.XXXXXX") || return 1
-        awk '!/^DISABLE_CUSTOM=/' "${ZAPRET2_CONFIG}" > "${tmp}" || return 1
-        [ -z "${value}" ] || printf 'DISABLE_CUSTOM="%s"\n' "${value}" >> "${tmp}"
-        cat "${tmp}" > "${ZAPRET2_CONFIG}" || return 1
-        rm -f "${tmp}"
+    if [ -f "$ZAPRET2_CONFIG" ]; then
+        zapret_edit_config -v value="$value" '
+            !/^DISABLE_CUSTOM=/
+            END { if (value != "") print "DISABLE_CUSTOM=\"" value "\"" }
+        ' || return 1
     fi
 }
 
@@ -89,6 +88,7 @@ discord_fix_apply_worker() {
             tui_error "Уже есть сохранённый скрипт: ${state}/previous-script. Сначала восстановите его."; return 1;
         }
     fi
+    Z2M_DIRTY=1
     mkdir -p "${CUSTOM_D_DIR}" || return 1
     if [ ! -d "${state}" ]; then
         (umask 077; mkdir "${state}") || return 1
@@ -121,6 +121,7 @@ discord_fix_remove_worker() {
         tui_error "Скрипт #50 не принадлежит менеджеру или был изменён. Он не удалён."; return 1;
     }
     zapret_is_running && was_running=1
+    Z2M_DIRTY=1
     zapret_stop || return 1
     rm -f "${CUSTOM_SCRIPT_50}" || return 1
     if [ -f "${state}/previous-script" ]; then

@@ -77,13 +77,13 @@ run_dns_menu() {
                 _check_dns_poisoning
                 ;;
             2)
-                _setup_doh
+                z2m_with_lock _setup_doh
                 ;;
             3)
-                _set_secure_dnsmasq
+                z2m_with_lock _set_secure_dnsmasq
                 ;;
             4)
-                _disable_doh
+                z2m_with_lock _disable_doh
                 ;;
             5)
                 run_doh_fix_menu
@@ -129,14 +129,18 @@ dns_set_dnsmasq_servers() {
     shift
     local existing="" entry="" kept=""
     if [ "${keep_split}" = "1" ]; then
-        existing=$(uci -q get dhcp.@dnsmasq[0].server 2>/dev/null || :)
+        if ! existing=$(uci -q get 'dhcp.@dnsmasq[0].server' 2>/dev/null); then
+            uci -q get 'dhcp.@dnsmasq[0]' >/dev/null 2>&1 || return 1
+        fi
         for entry in ${existing}; do
             case "${entry}" in
                 /*) kept="${kept} ${entry}" ;;
             esac
         done
     fi
-    uci -q delete dhcp.@dnsmasq[0].server 2>/dev/null || :
+    if [ -n "$existing" ]; then
+        uci -q delete 'dhcp.@dnsmasq[0].server' || return 1
+    fi
     for entry in ${kept}; do
         uci add_list "dhcp.@dnsmasq[0].server=${entry}" || return 1
     done
@@ -163,6 +167,80 @@ dns_configure_doh_section() {
         uci set "${section}.listen_addr=127.0.0.1" &&
         uci set "${section}.listen_port=5053"
 }
+
+dns_service() {
+    "/etc/init.d/$1" "$2" >/dev/null 2>&1
+}
+
+dns_restore() {
+    local rc=0
+    trap '' INT TERM HUP
+    if [ -f "$backup/installing" ] && [ -x /etc/init.d/https-dns-proxy ]; then
+        dns_service https-dns-proxy stop || :
+        dns_service https-dns-proxy disable || rc=1
+    fi
+    if [ -s "$backup/https-dns-proxy" ]; then
+        dns_service https-dns-proxy stop || :
+        uci import https-dns-proxy < "$backup/https-dns-proxy" &&
+            uci commit https-dns-proxy || rc=1
+        dns_service https-dns-proxy "$boot" || rc=1
+        if [ "$running" = 1 ]; then dns_service https-dns-proxy restart || rc=1; fi
+    fi
+    uci import dhcp < "$backup/dhcp" && uci commit dhcp &&
+        dns_service dnsmasq restart || rc=1
+    if [ "$rc" = 0 ]; then
+        rm -r "$backup"
+        tui_warn "Изменение отменено. Прежняя конфигурация DNS восстановлена."
+    else
+        tui_error "Восстановление DNS не завершено. Копии сохранены в $backup"
+    fi
+}
+
+dns_change() (
+    local mode="$1" first="${2:-}" second="${3:-}" boot=disable running=0 noresolv=1 backup
+    command -v uci >/dev/null 2>&1 || exit 1
+    backup=$(mktemp -d "$Z2M_TMP/dns.XXXXXX") || exit 1
+    trap 'rm -r "$backup"' EXIT
+    uci export dhcp > "$backup/dhcp" && [ -s "$backup/dhcp" ] || exit 1
+    if [ -x /etc/init.d/https-dns-proxy ] || [ -f /etc/config/https-dns-proxy ]; then
+        uci export https-dns-proxy > "$backup/https-dns-proxy" &&
+            [ -s "$backup/https-dns-proxy" ] || exit 1
+        is_doh_running && running=1
+        dns_service https-dns-proxy enabled && boot=enable
+    fi
+    trap 'exit 1' INT TERM HUP
+    trap dns_restore EXIT
+    if [ "$mode" = doh ]; then
+        if ! command -v https-dns-proxy >/dev/null 2>&1; then
+            : > "$backup/installing" || exit 1
+            if command -v apk >/dev/null 2>&1; then
+                apk add https-dns-proxy || exit 1
+            else
+                opkg update && opkg install https-dns-proxy || exit 1
+            fi
+        fi
+        dns_configure_doh_section "$first" "$second" && uci commit https-dns-proxy &&
+            dns_service https-dns-proxy enable && dns_service https-dns-proxy restart || exit 1
+        first=127.0.0.1#5053 second=""
+    else
+        if [ -s "$backup/https-dns-proxy" ]; then
+            if [ "$running" = 1 ]; then dns_service https-dns-proxy stop || exit 1; fi
+            dns_service https-dns-proxy disable || exit 1
+        fi
+        [ "$mode" != reset ] || noresolv=0
+    fi
+    dns_set_dnsmasq_servers 1 "$first" "$second" &&
+        uci set "dhcp.@dnsmasq[0].noresolv=$noresolv" && uci commit dhcp &&
+        dns_service dnsmasq restart || exit 1
+    sleep 2
+    if [ "$mode" = doh ]; then is_doh_running || exit 1; fi
+    if command -v nslookup >/dev/null 2>&1; then
+        nslookup openwrt.org 127.0.0.1 >/dev/null 2>&1 || exit 1
+    fi
+    if [ "$mode" = doh ] && doh_fix_is_enabled; then doh_fix_refresh || exit 1; fi
+    trap - EXIT
+    rm -r "$backup"
+)
 
 _setup_doh() {
     tui_banner
@@ -266,115 +344,12 @@ _setup_doh() {
         return 1
     fi
 
-    tui_info "Проверка пакета https-dns-proxy..."
-    if ! command -v https-dns-proxy >/dev/null 2>&1; then
-        tui_info "Устанавливаем https-dns-proxy..."
-        if command -v apk >/dev/null 2>&1; then
-            apk add https-dns-proxy >/dev/null 2>&1
-        elif command -v opkg >/dev/null 2>&1; then
-            opkg update >/dev/null 2>&1
-            opkg install https-dns-proxy >/dev/null 2>&1
-        fi
-    fi
-
-    if command -v https-dns-proxy >/dev/null 2>&1; then
-        z2m_prepare_runtime || return 1
-        local doh_was_running=0 doh_was_enabled=0
-        is_doh_running && doh_was_running=1
-        [ -x /etc/init.d/https-dns-proxy ] && /etc/init.d/https-dns-proxy enabled >/dev/null 2>&1 && doh_was_enabled=1
-        local dhcp_backup doh_backup
-        dhcp_backup=$(mktemp "${Z2M_TMP}/dhcp_backup.XXXXXX") || return 1
-        doh_backup=$(mktemp "${Z2M_TMP}/doh_backup.XXXXXX") || {
-            rm -f "${dhcp_backup}"; return 1;
-        }
-        if ! uci export dhcp > "${dhcp_backup}" 2>/dev/null; then
-            tui_error "Не удалось сохранить текущую конфигурацию DNS."
-            rm -f "${dhcp_backup}" "${doh_backup}"
-            tui_pause
-            return 1
-        fi
-        uci export https-dns-proxy > "${doh_backup}" 2>/dev/null || : > "${doh_backup}"
-
-        # Конфигурация https-dns-proxy
-        local dns_config_ok=1
-        dns_configure_doh_section "${bootstrap_ips}" "${doh_url}" || dns_config_ok=0
-        uci commit https-dns-proxy 2>/dev/null || dns_config_ok=0
-        if doh_fix_is_enabled && [ "${dns_config_ok}" -eq 1 ]; then
-            doh_fix_refresh || true
-        fi
-
-        /etc/init.d/https-dns-proxy enable >/dev/null 2>&1
-        /etc/init.d/https-dns-proxy restart >/dev/null 2>&1
-
-        # Направляем dnsmasq на локальный DoH прокси (127.0.0.1#5053), сохраняя split-DNS правила
-        dns_set_dnsmasq_servers 1 "127.0.0.1#5053" || dns_config_ok=0
-        uci set dhcp.@dnsmasq[0].noresolv="1" || dns_config_ok=0
-        uci commit dhcp || dns_config_ok=0
-        /etc/init.d/dnsmasq restart >/dev/null 2>&1
-
-        sleep 2
-        local doh_ok=0
-        if [ "${dns_config_ok}" -eq 1 ] && is_doh_running; then
-            if command -v nslookup >/dev/null 2>&1; then
-                nslookup openwrt.org 127.0.0.1 >/dev/null 2>&1 && doh_ok=1
-            else
-                doh_ok=1
-            fi
-        fi
-
-        if [ "${doh_ok}" -ne 1 ]; then
-            tui_error "DoH-прокси не прошёл проверку. Восстанавливаем предыдущую DNS-конфигурацию."
-            local rollback_ok=1
-            /etc/init.d/https-dns-proxy stop >/dev/null 2>&1
-            uci import dhcp < "${dhcp_backup}" 2>/dev/null || rollback_ok=0
-            uci commit dhcp 2>/dev/null || rollback_ok=0
-            if [ -s "${doh_backup}" ]; then
-                uci import https-dns-proxy < "${doh_backup}" 2>/dev/null || rollback_ok=0
-                uci commit https-dns-proxy 2>/dev/null || rollback_ok=0
-            else
-                [ -z "${DNS_DOH_SECTION:-}" ] || uci -q delete "${DNS_DOH_SECTION}" 2>/dev/null || true
-                uci commit https-dns-proxy 2>/dev/null || rollback_ok=0
-            fi
-            if [ "${doh_was_enabled}" -ne 1 ] && [ -x /etc/init.d/https-dns-proxy ]; then
-                /etc/init.d/https-dns-proxy disable >/dev/null 2>&1
-            fi
-            if doh_fix_is_enabled; then
-                doh_fix_refresh || true
-            fi
-            if [ "${doh_was_running}" -eq 1 ]; then
-                /etc/init.d/https-dns-proxy restart >/dev/null 2>&1 || rollback_ok=0
-            else
-                /etc/init.d/https-dns-proxy stop >/dev/null 2>&1
-            fi
-            /etc/init.d/dnsmasq restart >/dev/null 2>&1 || rollback_ok=0
-            if [ "${rollback_ok}" -eq 1 ]; then
-                rm -f "${dhcp_backup}" "${doh_backup}"
-            else
-                tui_error "Откат DNS не завершён. Резервные копии сохранены: ${dhcp_backup} ${doh_backup}"
-            fi
-            tui_pause
-            return 1
-        fi
-        rm -f "${dhcp_backup}" "${doh_backup}"
-        tui_success "DoH (${doh_name}) успешно настроен и проверен через 127.0.0.1:5053!"
+    if dns_change doh "$bootstrap_ips" "$doh_url"; then
+        tui_success "DoH ($doh_name) настроен."
     else
-        tui_warn "Пакет https-dns-proxy недоступен в репозиториях вашего роутера."
-        tui_info "Настраиваем безопасные DNS напрямую в dnsmasq..."
-        local ip1 ip2
-        ip1=$(echo "${bootstrap_ips}" | cut -d',' -f1)
-        ip2=$(echo "${bootstrap_ips}" | cut -d',' -f2)
-        if ! dns_set_dnsmasq_servers 1 "${ip1}" "${ip2}"; then
-            tui_error "Не удалось записать DNS-серверы в dnsmasq."
-            tui_pause
-            return 1
-        fi
-        if ! uci set dhcp.@dnsmasq[0].noresolv="1" || ! uci commit dhcp; then
-            tui_error "Не удалось сохранить noresolv в dnsmasq."
-            tui_pause
-            return 1
-        fi
-        /etc/init.d/dnsmasq restart >/dev/null 2>&1 || tui_warn "dnsmasq не перезапустился — проверьте службу вручную."
-        tui_success "DNS (${doh_name}) успешно настроен в dnsmasq!"
+        tui_error "Не удалось применить DoH. Переход на обычный DNS без шифрования доступен отдельно в меню."
+        tui_pause
+        return 1
     fi
     tui_pause
 }
@@ -407,49 +382,30 @@ _set_secure_dnsmasq() {
 
     if is_doh_running; then
         local stop_doh
-        stop_doh=$(tui_prompt "Сейчас активен https-dns-proxy. Остановить его, чтобы dnsmasq использовал выбранные DNS? [y/N]" "Y")
+        stop_doh=$(tui_prompt "Сейчас активен https-dns-proxy. Остановить его, чтобы dnsmasq использовал выбранные DNS? [y/N]" "N")
         case "${stop_doh}" in
             y|Y|yes|YES) ;;
             *) tui_info "Оставлено как есть."; tui_pause; return 0 ;;
         esac
-        /etc/init.d/https-dns-proxy stop >/dev/null 2>&1
-        /etc/init.d/https-dns-proxy disable >/dev/null 2>&1
     fi
-
-    tui_info "Настройка ${d_name} (${d1}, ${d2}) в dnsmasq..."
-    if ! dns_set_dnsmasq_servers 1 "${d1}" "${d2}"; then
-        tui_error "Не удалось записать DNS-серверы в dnsmasq."
+    if dns_change plain "$d1" "$d2"; then
+        tui_success "$d_name установлен в dnsmasq."
+    else
+        tui_error "Не удалось применить DNS."
         tui_pause
         return 1
     fi
-    if ! uci set dhcp.@dnsmasq[0].noresolv="1" || ! uci commit dhcp; then
-        tui_error "Не удалось сохранить noresolv в dnsmasq."
-        tui_pause
-        return 1
-    fi
-    /etc/init.d/dnsmasq restart >/dev/null 2>&1 || tui_warn "dnsmasq не перезапустился — проверьте службу вручную."
-    tui_success "${d_name} успешно установлен в dnsmasq!"
     tui_pause
 }
 
 _disable_doh() {
-    tui_info "Отключение DoH и сброс DNS на стандартные провайдера (DHCP)..."
-    if [ -f /etc/init.d/https-dns-proxy ]; then
-        /etc/init.d/https-dns-proxy stop >/dev/null 2>&1
-        /etc/init.d/https-dns-proxy disable >/dev/null 2>&1
-    fi
-    if ! dns_set_dnsmasq_servers 1; then
-        tui_error "Не удалось сбросить список DNS в dnsmasq."
+    if dns_change reset; then
+        tui_success "DNS сброшен на параметры провайдера."
+    else
+        tui_error "Не удалось сбросить DNS."
         tui_pause
         return 1
     fi
-    if ! uci set dhcp.@dnsmasq[0].noresolv="0" || ! uci commit dhcp; then
-        tui_error "Не удалось сохранить настройки dnsmasq."
-        tui_pause
-        return 1
-    fi
-    /etc/init.d/dnsmasq restart >/dev/null 2>&1 || tui_warn "dnsmasq не перезапустился — проверьте службу вручную."
-    tui_success "DNS успешно сброшен на параметры провайдера."
     tui_pause
 }
 
@@ -462,18 +418,32 @@ doh_fix_apply() {
     z2m_run_guarded doh_fix_apply_worker "${mode}"
 }
 
+doh_fix_previous_profile() {
+    local file previous
+    file=$(doh_fix_state_file)
+    [ -f "$file" ] || return 0
+    previous=$(sed -n '2p' "$file")
+    # Legacy state files only recorded the mode.
+    if [ -n "$previous" ]; then printf '%s\n' "$previous"
+    else doh_fix_build_profile; fi
+}
+
 doh_fix_apply_worker() {
     local mode="${1:-auto}"
     zapret_is_installed || { tui_error "Zapret2 не установлен."; return 1; }
     local state_file domains doh_profile cur_opt new_opt
     state_file=$(doh_fix_state_file)
     mkdir -p "${ZAPRET2_DIR}" 2>/dev/null || return 1
-    printf '%s\n' "${mode}" > "${state_file}" || return 1
+    local previous
+    previous=$(doh_fix_previous_profile) || return 1
 
     domains=$(doh_fix_resolve_domains "${mode}")
     doh_profile=$(doh_fix_build_profile "${mode}")
     cur_opt=$(zapret_get_opt)
-    new_opt=$(combo_patch_doh_opt "${cur_opt}" "${doh_profile}")
+    [ -n "$doh_profile" ] || return 1
+    new_opt=$(combo_patch_doh_opt "$cur_opt" "$doh_profile" "$previous") || return 1
+    Z2M_DIRTY=1
+    printf '%s\n%s\n' "$mode" "$doh_profile" > "$state_file" || return 1
     [ -n "${new_opt}" ] || return 1
 
     zapret_set_opt "${new_opt}" || return 1
@@ -490,9 +460,13 @@ doh_fix_remove_worker() {
     zapret_is_installed || { tui_error "Zapret2 не установлен."; return 1; }
     local state_file cur_opt new_opt
     state_file=$(doh_fix_state_file)
-    rm -f "${state_file}" 2>/dev/null || return 1
-    cur_opt=$(zapret_get_opt)
-    new_opt=$(combo_patch_doh_opt "${cur_opt}" "")
+    [ -f "$state_file" ] || return 0
+    local previous
+    previous=$(doh_fix_previous_profile) || return 1
+    cur_opt=$(zapret_get_opt) || return 1
+    new_opt=$(combo_patch_doh_opt "$cur_opt" "" "$previous") || return 1
+    Z2M_DIRTY=1
+    rm -f "$state_file" || return 1
     if [ -n "${new_opt}" ] && [ "${new_opt}" != "${cur_opt}" ]; then
         zapret_set_opt "${new_opt}" || return 1
     fi

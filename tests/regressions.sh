@@ -69,7 +69,7 @@ rollback_failed_apply() (
     ! zapret_set_opt candidate || return 1
     cmp -s "${ZAPRET2_CONFIG}" "${CASE_DIR}/original" &&
         [ "$(cat "${CASE_DIR}/status")" = "${1:-running}" ] &&
-        [ ! -d "${Z2M_TMP}/operation.lock" ]
+        [ ! -e "${Z2M_TMP}/operation.lock" ]
 )
 check "failed apply restores options, ports and running state" rollback_failed_apply running
 check "failed apply restores originally stopped state" rollback_failed_apply stopped
@@ -165,6 +165,18 @@ snapshot_uci_and_flat() (
 )
 check "snapshot restores both UCI and flat config" snapshot_uci_and_flat
 
+vpn_state_snapshot_roundtrip() (
+    fixture
+    local state backup
+    state="${ZAPRET2_DIR}/.z2m-vpn-ports"
+    printf '443|443,51820\n' > "${state}" || return 1
+    backup=$(zapret_backup_config) || return 1
+    printf '80|80,51820\n' > "${state}" || return 1
+    zapret_restore_config "${backup}" &&
+        [ "$(cat "${state}")" = '443|443,51820' ]
+)
+check "transaction snapshot restores WireGuard UDP port state" vpn_state_snapshot_roundtrip
+
 selector_fixture() {
     CATALOG_COUNT=1
     FLOWSEAL_COUNT=0
@@ -209,7 +221,7 @@ cancel_workflow() (
     case "${SIGNAL_NAME}" in INT) [ "${rc}" -eq 130 ] ;; HUP) [ "${rc}" -eq 129 ] ;; *) [ "${rc}" -eq 143 ] ;; esac || return 1
     cmp -s "${ZAPRET2_CONFIG}" "${CASE_DIR}/original" &&
         [ "$(cat "${CASE_DIR}/status")" = running ] &&
-        [ ! -d "${Z2M_TMP}/operation.lock" ]
+        [ ! -e "${Z2M_TMP}/operation.lock" ]
 )
 for mode in run_strategy_autoselect run_test_youtube_only run_test_discord_only; do
     check "${mode}: signal during first apply rolls back and fails CLI" cancel_workflow "${mode}" 1
@@ -809,7 +821,7 @@ autoselect_fast_shortlist_and_domain_report() (
     printf 'www.youtube.com 1\nwww.youtube.com 1\ngateway.discord.gg 0\n' > "${report}"
     out=$(autoselect_print_domain_report "${report}" 'www.youtube.com gateway.discord.gg')
     echo "${out}" | grep -q 'www.youtube.com.*OK (2/2)' || return 1
-    echo "${out}" | grep -q 'gateway.discord.gg.*Блок (0/1)'
+    echo "${out}" | grep -q 'gateway.discord.gg.*Нет ответа (0/1)'
 )
 check "autoselect shortlists by fast score and reports per-domain results" autoselect_fast_shortlist_and_domain_report
 
@@ -1012,18 +1024,50 @@ check "VPN preset checks whether the WireGuard port is intercepted" vpn_port_ran
 
 vpn_profile_add_remove() (
     local opt with without
-    opt="--filter-tcp=80 --lua-desync=drop --new --filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=multisplit:pos=1"
+    opt="--blob=tls_google:@/tmp/tls.bin --filter-udp=1-65535 --payload=all --lua-desync=drop --new --filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=multisplit:pos=1"
     with=$(vpn_wg_add_profile "${opt}" 51820 real) || return 1
-    echo "${with}" | grep -q -- '--blob=wireguard_init:@' || return 1
+    echo "${with}" | grep -q -- '--blob=z2m_wireguard_init:@' || return 1
+    echo "${with}" | grep -q -- '--blob=tls_google:@/tmp/tls.bin' || return 1
     echo "${with}" | grep -q -- '--filter-udp=51820' || return 1
     echo "${with}" | grep -q -- '--filter-l7=wireguard' || return 1
     echo "${with}" | grep -q -- 'wireguard_initiation' || return 1
     echo "${with}" | grep -q -- 'repeats=11' || return 1
+    printf '%s\n' "${with}" | awk '{ wg=index($0,"--filter-l7=wireguard"); broad=index($0,"--filter-udp=1-65535"); exit !(wg && broad && wg < broad) }' || return 1
     [ "$(vpn_wg_add_profile "${with}" 51820 real)" = "${with}" ] || return 1
     without=$(vpn_wg_remove_profile "${with}")
     [ "${without}" = "${opt}" ]
 )
 check "VPN preset adds and removes the real WireGuard profile idempotently" vpn_profile_add_remove
+
+vpn_user_wireguard_profile_preserved() (
+    local opt with without
+    opt="--blob=user_wg_init:@/tmp/user-wg.bin --blob=tls_google:@/tmp/tls.bin --filter-l7=wireguard --payload=wireguard_initiation --out-range=-n2 --lua-desync=fake:blob=user_wg_init:repeats=11 --new --filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=multisplit:pos=1"
+    with=$(vpn_wg_add_profile "${opt}" common real) || return 1
+    without=$(vpn_wg_remove_profile "${with}")
+    [ "${without}" = "${opt}" ]
+)
+check "VPN preset removal preserves user WireGuard rules and global blobs" vpn_user_wireguard_profile_preserved
+
+vpn_blob_path_rejects_invalid_copy() (
+    fixture
+    mkdir -p "${ZAPRET2_FAKE_DIR}"
+    dd if=/dev/zero of="${ZAPRET2_FAKE_DIR}/wireguard_initiation.bin" bs=148 count=1 2>/dev/null || return 1
+    [ "$(vpn_wg_blob_path)" = "${Z2M_DIR}/fake/wireguard_initiation.bin" ]
+)
+check "VPN preset skips an invalid installed blob and uses the validated bundled one" vpn_blob_path_rejects_invalid_copy
+
+vpn_apply_requires_base_strategy() (
+    fixture
+    local udp_before
+    udp_before=$(zapret_get_ports_udp)
+    zapret_get_opt() { echo '--blob=tls_google:@/tmp/tls.bin'; }
+    ! vpn_wg_apply common real >/dev/null 2>&1 || return 1
+    cmp -s "${ZAPRET2_CONFIG}" "${CASE_DIR}/original" &&
+        [ "$(zapret_get_ports_udp)" = "${udp_before}" ] &&
+        [ ! -f "${ZAPRET2_DIR}/.z2m-vpn-ports" ] &&
+        [ ! -f "${ZAPRET2_DIR}/.z2m-ports-manual" ]
+)
+check "VPN preset requires a base strategy before changing ports or globals" vpn_apply_requires_base_strategy
 
 vpn_zero_profile() (
     local profile
@@ -1058,11 +1102,11 @@ check "VPN prompt returns only the chosen port spec on stdout" vpn_prompt_spec_s
 
 vpn_auto_mode_restores_ports() (
     fixture
+    zapret_write_opt_to_config '--filter-tcp=443 --payload=tls_client_hello --lua-desync=multisplit:pos=1' || return 1
     zapret_get_ports_tcp() { echo "80,443"; }
     zapret_get_ports_udp() { cat "${CASE_DIR}/udp" 2>/dev/null || echo "443"; }
     zapret_set_ports() { printf '%s\n' "$2" > "${CASE_DIR}/udp"; }
     zapret_set_opt() { printf 'NFQWS2_OPT="%s"\n' "$1" > "${ZAPRET2_CONFIG}"; }
-    zapret_get_opt() { echo "base-opt"; }
     vpn_wg_apply auto real >/dev/null 2>&1 || return 1
     [ "$(cat "${CASE_DIR}/udp")" = "1-65535" ] || return 1
     grep -q 'filter-l7=wireguard' "${ZAPRET2_CONFIG}" || return 1
@@ -1074,11 +1118,11 @@ check "VPN auto mode intercepts all UDP and disable restores the old list" vpn_a
 
 vpn_apply_enables_port() (
     fixture
+    zapret_write_opt_to_config '--filter-tcp=443 --payload=tls_client_hello --lua-desync=multisplit:pos=1' || return 1
     zapret_get_ports_tcp() { echo "80,443"; }
     zapret_get_ports_udp() { echo "443"; }
     zapret_set_ports() { printf '%s\n' "$2" > "${CASE_DIR}/ports"; }
     zapret_set_opt() { printf 'NFQWS2_OPT="%s"\n' "$1" > "${ZAPRET2_CONFIG}"; }
-    zapret_get_opt() { echo "base-opt"; }
     vpn_wg_apply 51820 >/dev/null 2>&1 || return 1
     grep -q '51820' "${CASE_DIR}/ports" || return 1
     grep -q 'filter-l7=wireguard' "${ZAPRET2_CONFIG}" || return 1
@@ -1086,6 +1130,94 @@ vpn_apply_enables_port() (
     grep -q 'repeats=11' "${ZAPRET2_CONFIG}"
 )
 check "VPN preset adds the real blob and the WireGuard port to the intercepted UDP list" vpn_apply_enables_port
+
+vpn_cycle_restores_ports_and_manual_marker() (
+    fixture
+    local marker opt
+    marker="${ZAPRET2_DIR}/.z2m-ports-manual"
+    opt='--filter-tcp=443 --payload=tls_client_hello --lua-desync=multisplit:pos=1'
+    printf 'NFQWS2_ENABLE="1"\n' >> "${ZAPRET2_CONFIG}" || return 1
+    zapret_write_opt_to_config "${opt}" || return 1
+    cp "${ZAPRET2_CONFIG}" "${CASE_DIR}/original" || return 1
+    [ ! -f "${marker}" ] || return 1
+    z2m_run_guarded vpn_wg_apply common real >/dev/null 2>&1 || return 1
+    [ -f "${marker}" ] || return 1
+    z2m_run_guarded vpn_wg_disable >/dev/null 2>&1 || return 1
+    [ ! -f "${marker}" ] &&
+        [ "$(zapret_get_ports_udp)" = '443' ] &&
+        [ ! -f "${ZAPRET2_DIR}/.z2m-vpn-ports" ] &&
+        cmp -s "${ZAPRET2_CONFIG}" "${CASE_DIR}/original"
+)
+check "WireGuard apply and disable restore UDP ports and manual-port state" vpn_cycle_restores_ports_and_manual_marker
+
+vpn_apply_rollback_restores_state() (
+    fixture
+    zapret_write_opt_to_config '--filter-tcp=443 --payload=tls_client_hello --lua-desync=multisplit:pos=1' || return 1
+    cp "${ZAPRET2_CONFIG}" "${CASE_DIR}/original" || return 1
+    FAIL_AT=2
+    ! z2m_run_guarded vpn_wg_apply common real >/dev/null 2>&1 || return 1
+    [ ! -f "${ZAPRET2_DIR}/.z2m-vpn-ports" ] &&
+        [ ! -f "${ZAPRET2_DIR}/.z2m-ports-manual" ] &&
+        cmp -s "${ZAPRET2_CONFIG}" "${CASE_DIR}/original" &&
+        [ "$(cat "${CASE_DIR}/status")" = running ]
+)
+check "failed WireGuard apply rolls back its UDP state and ports" vpn_apply_rollback_restores_state
+
+vpn_disable_rollback_restores_state() (
+    fixture
+    local state opt applied
+    applied='80,443,1194,5060,51820'
+    opt=$(vpn_wg_add_profile '--filter-tcp=443 --payload=tls_client_hello --lua-desync=multisplit:pos=1' common real) || return 1
+    printf 'NFQWS2_OPT="%s"\nNFQWS2_PORTS_TCP="80,443"\nNFQWS2_PORTS_UDP="%s"\nDISABLE_CUSTOM="1"\n' \
+        "${opt}" "${applied}" > "${ZAPRET2_CONFIG}" || return 1
+    cp "${ZAPRET2_CONFIG}" "${CASE_DIR}/original" || return 1
+    state=$(vpn_wg_ports_state_file)
+    printf '443|%s\n' "${applied}" > "${state}" || return 1
+    FAIL_AT=2
+    ! z2m_run_guarded vpn_wg_disable >/dev/null 2>&1 || return 1
+    cmp -s "${ZAPRET2_CONFIG}" "${CASE_DIR}/original" &&
+        [ "$(cat "${state}")" = "443|${applied}" ] &&
+        [ "$(cat "${CASE_DIR}/status")" = running ]
+)
+check "failed WireGuard disable keeps its profile and UDP restore marker" vpn_disable_rollback_restores_state
+
+vpn_disable_requires_base_strategy() (
+    fixture
+    local opt state applied
+    applied='80,443,1194,5060,51820'
+    opt=$(vpn_wg_add_profile '--blob=tls_google:@/tmp/tls.bin' common real) || return 1
+    printf 'NFQWS2_OPT="%s"\nNFQWS2_PORTS_TCP="80,443"\nNFQWS2_PORTS_UDP="%s"\nDISABLE_CUSTOM="1"\n' \
+        "${opt}" "${applied}" > "${ZAPRET2_CONFIG}" || return 1
+    state=$(vpn_wg_ports_state_file)
+    printf '443|%s|0\n' "${applied}" > "${state}" || return 1
+    cp "${ZAPRET2_CONFIG}" "${CASE_DIR}/original" || return 1
+    ! vpn_wg_disable >/dev/null 2>&1 || return 1
+    cmp -s "${ZAPRET2_CONFIG}" "${CASE_DIR}/original" &&
+        [ "$(cat "${state}")" = "443|${applied}|0" ] &&
+        [ ! -f "${ZAPRET2_DIR}/.z2m-ports-manual" ] &&
+        [ "$(cat "${CASE_DIR}/status")" = running ]
+)
+check "WireGuard disable refuses to remove the only strategy" vpn_disable_requires_base_strategy
+
+vpn_reapply_keeps_manual_ports() (
+    fixture
+    local udp_file state
+    udp_file="${CASE_DIR}/udp"
+    zapret_write_opt_to_config '--filter-tcp=443 --payload=tls_client_hello --lua-desync=multisplit:pos=1' || return 1
+    printf '443\n' > "${udp_file}"
+    zapret_get_ports_tcp() { echo '80,443'; }
+    zapret_get_ports_udp() { cat "${udp_file}"; }
+    zapret_set_ports() { printf '%s\n' "$2" > "${udp_file}"; }
+    zapret_set_opt() { zapret_write_opt_to_config "$1"; }
+    vpn_wg_apply common real >/dev/null 2>&1 || return 1
+    printf '12000\n' > "${udp_file}"
+    vpn_wg_apply common real >/dev/null 2>&1 || return 1
+    state=$(vpn_wg_ports_state_file)
+    [ "$(cut -d'|' -f1 "${state}")" = '12000' ] || return 1
+    vpn_wg_disable >/dev/null 2>&1 || return 1
+    [ "$(cat "${udp_file}")" = '12000' ]
+)
+check "WireGuard reapply preserves manually changed UDP ports" vpn_reapply_keeps_manual_ports
 
 service_enable_toggle() (
     fixture
@@ -1180,6 +1312,19 @@ log_hint_printed_once() (
 )
 check "service log hint is printed once per run, not per strategy" log_hint_printed_once
 
+log_hint_skips_luci_noise() (
+    fixture
+    logread() {
+        echo 'Sun Dec 20 23:39:14 2026 daemon.err uhttpd[2980]: [info] luci: accepted login on /admin/services/zapret2/settings for root from 192.168.10.118'
+        echo 'Sun Dec 20 23:39:15 2026 daemon.err nfqws2[1234]: unknown option --lua-desync'
+    }
+    Z2M_LOG_HINT_SHOWN=0
+    zapret_log_hint 2>"${CASE_DIR}/hint"
+    ! grep -q 'accepted login' "${CASE_DIR}/hint" &&
+        grep -q 'nfqws2' "${CASE_DIR}/hint"
+)
+check "service log hint shows nfqws errors without LuCI access-log noise" log_hint_skips_luci_noise
+
 test_current_strategy_renders_ok() (
     fixture
     DIAGNOSTIC_HOSTS="test.host"
@@ -1192,8 +1337,9 @@ test_current_strategy_renders_ok() (
 check "run_test_current_strategy correctly displays OK status for accessible hosts" test_current_strategy_renders_ok
 
 test_quic_block_toggle() (
+    . "$ROOT/modules/ports.sh"
     fixture
-    . "${ROOT}/modules/ports.sh"
+    quic_reload() { [ "${reload_failure:-0}" = 0 ]; }
     local uci_state="${CASE_DIR}/uci_state"
     : > "${uci_state}"
     uci() {
@@ -1220,29 +1366,33 @@ test_quic_block_toggle() (
                 awk -v k="${key}" 'index($0, k) != 1' "${uci_state}" > "${uci_state}.tmp" 2>/dev/null || :
                 mv "${uci_state}.tmp" "${uci_state}"
                 ;;
+            export) cat "$uci_state" ;;
+            import) cat > "$uci_state" ;;
             commit) return 0 ;;
             *) return 0 ;;
         esac
     }
 
+    echo 'firewall.block_quic=rule' > "$uci_state"
     # Initially not blocked
     quic_is_blocked && return 1
 
     # Enable block
     quic_block_enable || return 1
     quic_is_blocked || return 1
-    grep -q "firewall.block_quic.target=REJECT" "${uci_state}" || return 1
+    grep -q "firewall.z2m_block_quic.target=REJECT" "${uci_state}" || return 1
 
     # Disable block
     quic_block_disable || return 1
     quic_is_blocked && return 1
-    grep -q "firewall.block_quic" "${uci_state}" && return 1
+    grep -qx "firewall.block_quic=rule" "$uci_state" || return 1
 
-    # Unnamed rule at index 0 must not stop scanning later rules
+    # Never adopt foreign rules, even if they have the old display name.
     printf 'firewall.@rule[0]=rule\nfirewall.@rule[1]=rule\nfirewall.@rule[1].name=Block-QUIC\nfirewall.@rule[1].target=REJECT\n' > "${uci_state}"
-    quic_is_blocked || return 1
-    quic_block_disable || return 1
-    ! quic_is_blocked
+    cp "$uci_state" "$CASE_DIR/before"
+    quic_block_disable && cmp -s "$CASE_DIR/before" "$uci_state" || return 1
+    reload_failure=1
+    ! quic_block_enable && cmp -s "$CASE_DIR/before" "$uci_state"
 )
 check "quic_block_enable and disable correctly manage firewall rule via UCI" test_quic_block_toggle
 
@@ -1330,7 +1480,9 @@ manifest_covers_repo() (
         done || return 1
     fi
     while IFS= read -r f; do
-        [ -z "${f}" ] || [ -f "${ROOT}/${f}" ] || return 1
+        [ -n "$f" ] || continue
+        [ -f "$ROOT/$f" ] || return 1
+        [ -z "${tracked:-}" ] || printf '%s\n' "$tracked" | grep -Fxq "$f" || return 1
     done < "${ROOT}/MANIFEST"
 )
 check "MANIFEST covers the repository for the raw update fallback" manifest_covers_repo
@@ -1414,3 +1566,232 @@ shell_syntax() {
     [ ! -s "${TMP_ROOT}/syntax-log" ]
 }
 check "all shell files pass sh -n" shell_syntax
+
+abrupt_worker_preserves_snapshot() (
+    fixture
+    abrupt() { echo temporary > "$ZAPRET2_CONFIG"; exec sh -c 'exit 1'; }
+    ! z2m_run_guarded abrupt >/dev/null 2>&1 || return 1
+    cmp -s "$CASE_DIR/original" "$Z2M_TMP"/operation.*/snapshot.*/config &&
+        [ ! -e "$Z2M_TMP/operation.lock" ]
+)
+check "unexpected worker death keeps the original snapshot" abrupt_worker_preserves_snapshot
+
+noop_keeps_service() (
+    fixture
+    zapret_stop() { : > "$CASE_DIR/stopped"; }
+    z2m_run_guarded true && ! z2m_run_guarded false && [ ! -e "$CASE_DIR/stopped" ]
+)
+check "early exits without changes never interrupt the service" noop_keeps_service
+
+flat_config_safe_edits() (
+    fixture
+    printf 'export NFQWS2_OPT="first\nsecond"\nUSER_KEY=42\n' > "$ZAPRET2_CONFIG"
+    [ "$(zapret_get_opt)" = "first second" ] || return 1
+    zapret_write_opt_to_config new && [ "$(zapret_get_opt)" = new ] || return 1
+    grep -qx 'USER_KEY=42' "$ZAPRET2_CONFIG" || return 1
+    printf 'NFQWS2_OPT="unfinished\nUSER_KEY=42\n' > "$ZAPRET2_CONFIG"
+    cp "$ZAPRET2_CONFIG" "$CASE_DIR/bad"
+    zapret_stop() { : > "$CASE_DIR/stopped"; }
+    ! zapret_set_opt new 2>/dev/null && [ ! -e "$CASE_DIR/stopped" ] &&
+        ! zapret_write_opt_to_config new &&
+        cmp -s "$CASE_DIR/bad" "$ZAPRET2_CONFIG" &&
+        cmp -s "$CASE_DIR/bad" "$ZAPRET2_CONFIG".broken.*
+)
+check "multiline exported options round trip and malformed files are preserved" flat_config_safe_edits
+
+single_uci_commit() (
+    fixture
+    : > "$UCI_CONFIG"
+    uci() {
+        case "$1" in
+            -q) grep -F "$3=" "$UCI_CONFIG" | tail -1 | cut -d= -f2- ;;
+            set) echo "$2" >> "$UCI_CONFIG" ;;
+            commit) echo "$2" >> "$CASE_DIR/commits" ;;
+            *) return 1 ;;
+        esac
+    }
+    eval "$REAL_ZAPRET_RESTART"
+    zapret_set_opt_raw candidate 8443 &&
+        [ "$(cat "$CASE_DIR/commits")" = zapret2 ] &&
+        [ "$(zapret_get_opt)" = candidate ]
+)
+check "one apply batches UCI changes into one commit" single_uci_commit
+
+ws_preserves_user_settings() (
+    fixture
+    zapret_write_opt_to_config '--filter-tcp=80' || return 1
+    zapret_write_ports_tcp_keepalive 8443 || return 1
+    flowseal_apply_ws_mode off && [ "$(zapret_get_ports_tcp_keepalive)" = 8443 ] &&
+        [ "$(cat "$CASE_DIR/restarts")" = 0 ] || return 1
+    flowseal_apply_ws_mode ws-disorder && flowseal_apply_ws_mode off &&
+        [ "$(zapret_get_ports_tcp_keepalive)" = 8443 ] || return 1
+    flowseal_apply_ws_mode ws-disorder && zapret_write_ports_tcp_keepalive 9000 &&
+        flowseal_apply_ws_mode off && [ "$(zapret_get_ports_tcp_keepalive)" = 9000 ]
+)
+check "WS preserves previous and manually edited keepalive values" ws_preserves_user_settings
+
+gamefilter_off_after_replace() (
+    fixture
+    DEFAULT_PORTS_TCP=80,443 DEFAULT_PORTS_UDP=443
+    zapret_set_opt "$(flowseal_get_opt 6)" "" && flowseal_apply_gamefilter_mode tcp &&
+        zapret_set_opt '--filter-tcp=80' "" && flowseal_apply_gamefilter_mode off &&
+        [ "$(flowseal_gamefilter_mode)" = off ] && [ "$(zapret_get_ports_tcp)" = 80,443 ] &&
+        [ "$(zapret_get_opt)" = '--filter-tcp=80' ]
+)
+check "GameFilter releases old ports after the profile was replaced" gamefilter_off_after_replace
+
+vpn_scope_and_tcp_edits() (
+    fixture
+    zapret_write_opt_to_config '--filter-tcp=443' || return 1
+    z2m_run_guarded vpn_wg_apply auto zero && z2m_run_guarded vpn_wg_apply 51820 zero &&
+        [ "$(zapret_get_ports_udp)" = '443,51820' ] || return 1
+    zapret_set_ports 80,443,9000 443,51820 && z2m_run_guarded vpn_wg_disable &&
+        zapret_set_opt '--filter-tcp=443' &&
+        [ "$(zapret_get_ports_udp)" = 443 ] && [ "$(zapret_get_ports_tcp)" = 80,443,9000 ] &&
+        [ -f "$ZAPRET2_DIR/.z2m-ports-manual" ]
+)
+check "narrowing VPN scope releases old ports and respects manual TCP edits" vpn_scope_and_tcp_edits
+
+doh_ignores_foreign_rules() (
+    fixture
+    local original='--filter-tcp=443 --filter-l7=tls --hostlist-domains=example.org --new --filter-tcp=80'
+    zapret_write_opt_to_config "$original" && doh_fix_remove &&
+        [ "$(zapret_get_opt)" = "$original" ] || return 1
+    doh_fix_apply auto && doh_fix_remove && [ "$(zapret_get_opt)" = "$original" ]
+)
+check "DoH removal leaves unrelated domain rules alone" doh_ignores_foreign_rules
+
+dns_failed_restart() (
+    fixture
+    local config="$CASE_DIR/dhcp"
+    echo saved > "$config"
+    uci() {
+        [ "$1" != -q ] || shift
+        case "$1" in
+            get|export) cat "$config" ;;
+            delete) : > "$config" ;;
+            add_list) echo "$2" >> "$config" ;;
+            import) cat > "$config" ;;
+            commit|set) return 0 ;;
+            *) return 1 ;;
+        esac
+    }
+    dns_service() { [ "$(cat "$config")" = saved ]; }
+    ! dns_change plain 192.0.2.1 192.0.2.2 && [ "$(cat "$config")" = saved ]
+)
+check "DNS restart failure restores the old upstream list" dns_failed_restart
+
+failed_final_probe() (
+    fixture
+    selector_fixture
+    if [ "$1" = run_strategy_generator ]; then
+        generator_fixture
+        probe_host_list() {
+            if [ "$(cat "$CASE_DIR/restarts")" = 2 ]; then echo '3 3 15 15'
+            else echo '0 3 0 15'; fi
+        }
+    else
+        probe_hosts_map() {
+            if [ -n "${PROBE_MAP_LOG:-}" ]; then echo "example.org 0"; else echo "example.org 1"; fi
+        }
+    fi
+    ! "$1" >/dev/null 2>&1 && [ "$(cat "$CASE_DIR/restarts")" = 3 ] &&
+        cmp -s "$CASE_DIR/original" "$ZAPRET2_CONFIG"
+)
+check "selector rolls back a failed final probe" failed_final_probe run_strategy_autoselect
+check "generator rolls back a failed final probe" failed_final_probe run_strategy_generator
+
+probe_shared_budget() (
+    fixture
+    probe_host_list() { echo "$Z2M_PROBE_MAX_JOBS"; }
+    probe_job_limit() { echo "$Z2M_PROBE_MAX_JOBS"; }
+    Z2M_PROBE_MAX_JOBS=5
+    [ "$(probe_lists2 a b | tr '\n' ' ')" = '3 2 ' ] || return 1
+    Z2M_PROBE_MAX_JOBS=1
+    [ "$(probe_lists2 a b | tr '\n' ' ')" = '1 1 ' ]
+)
+check "two simultaneous lists split a single concurrency budget" probe_shared_budget
+
+probe_error_labels() (
+    fixture
+    probe_dns_resolve() { echo 192.0.2.1; }
+    curl() { return "$error"; }
+    error=28
+    [ "$(probe_dpi_verdict example.org)" = Timeout ] || return 1
+    error=35
+    [ "$(probe_dpi_verdict example.org)" = TLS ]
+)
+check "timeout and TLS errors do not claim a specific cause" probe_error_labels
+
+deploy_failure_preserves_working_copy() (
+    fixture
+    local src="$CASE_DIR/release" live="$CASE_DIR/manager" bin="$CASE_DIR/bin"
+    mkdir -p "$src/core" "$live" "$bin"
+    printf 'MANIFEST\ncore/config.sh\nzapret2-manager.sh\n' > "$src/MANIFEST"
+    echo 'version=2' > "$src/core/config.sh"
+    echo original > "$live/version"
+    echo previous > "$bin/z2m"
+    echo 'if' > "$src/zapret2-manager.sh"
+    ! manager_deploy "$src" "$live" "$bin" 2>/dev/null || return 1
+    [ "$(cat "$live/version")" = original ] && [ "$(cat "$bin/z2m")" = previous ] || return 1
+    # Fail verification after the swap, while one wrapper is already new.
+    printf 'case "$0" in */manager/*) exit 1 ;; esac\n' > "$src/zapret2-manager.sh"
+    ! manager_deploy "$src" "$live" "$bin" || return 1
+    [ "$(cat "$live/version")" = original ] && [ "$(cat "$bin/z2m")" = previous ] &&
+        [ ! -e "$bin/zsm" ] || return 1
+    echo 'echo new' > "$src/zapret2-manager.sh"
+    manager_deploy "$src" "$live" "$bin" &&
+        [ "$("$bin/z2m" --help)" = new ] && [ "$("$bin/zsm" --help)" = new ]
+)
+check "staging and wrapper failures preserve the previous manager" deploy_failure_preserves_working_copy
+
+verify_release_assets() (
+    fixture
+    local pkg="$CASE_DIR/file.ipk" expected
+    printf package > "$pkg"
+    expected=$(sha256sum "$pkg")
+    jsonfilter() { [ "$4" = '@.assets[@.name="file.ipk"].digest' ] && echo "sha256:${expected%% *}"; }
+    updater_verify_asset dummy file.ipk "$pkg" || return 1
+    echo changed >> "$pkg"
+    ! updater_verify_asset dummy file.ipk "$pkg" || return 1
+    echo local > "$CASE_DIR/zapret2-1andrevich.pub"
+    ! updater_apk_key dummy "$CASE_DIR" &&
+        [ "$(cat "$CASE_DIR/zapret2-1andrevich.pub")" = local ] &&
+        ! manager_path_valid '../invalid' && ! manager_path_valid '/absolute'
+)
+check "mismatched release data and unexpected signing keys fail closed" verify_release_assets
+
+update_failure_rolls_back() (
+    fixture
+    local failure="$1"
+    zapret_sync_fake_blobs() { return 0; }
+    zapret_sync_hostlists() { return 0; }
+    [ "$failure" != restart ] || FAIL_RESTART=1
+    zapret_get_installed_version() { echo 1.0; }
+    zapret_detect_system_arch() { SYSTEM_PKG_MGR=opkg SYSTEM_PKG_EXT=ipk SYSTEM_ARCH=test ARCH_CANDIDATES=test; }
+    updater_download() { printf package > "$2"; }
+    jsonfilter() {
+        local digest
+        digest=$(printf package | sha256sum)
+        echo "sha256:${digest%% *}"
+    }
+    opkg() {
+        [ "$1" = install ] || return 0
+        echo changed > "$ZAPRET2_CONFIG"
+        : > "$CASE_DIR/attempted"
+        [ "$failure" != install ]
+    }
+    ! zapret_run_update 2.0 0 1 >/dev/null 2>&1 &&
+        [ -f "$CASE_DIR/attempted" ] && cmp -s "$CASE_DIR/original" "$ZAPRET2_CONFIG" &&
+        [ "$(cat "$CASE_DIR/status")" = running ] || return 1
+    [ "$failure" = install ] || [ "$(cat "$CASE_DIR/restarts")" = 1 ]
+)
+for failure in install restart version; do
+    check "failed update ($failure) restores settings and service" update_failure_rolls_back "$failure"
+done
+
+update_rc_numeric() (
+    vercmp 1.0.6-rc10 1.0.6-rc2
+    [ "$?" = 1 ]
+)
+check "prerelease sequence numbers are compared numerically" update_rc_numeric

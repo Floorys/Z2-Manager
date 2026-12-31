@@ -9,74 +9,58 @@
 [ -f "${Z2M_DIR}/core/tui.sh" ] && . "${Z2M_DIR}/core/tui.sh"
 [ -f "${Z2M_DIR}/core/zapret_service.sh" ] && . "${Z2M_DIR}/core/zapret_service.sh"
 
+quic_owned_rule() {
+    [ "$(uci -q get firewall.z2m_block_quic.name)" = Z2M-Block-QUIC ] &&
+        [ "$(uci -q get firewall.z2m_block_quic.proto)" = udp ] &&
+        [ "$(uci -q get firewall.z2m_block_quic.dest_port)" = 443 ] &&
+        [ "$(uci -q get firewall.z2m_block_quic.src)" = lan ] &&
+        [ "$(uci -q get firewall.z2m_block_quic.dest)" = wan ] &&
+        [ "$(uci -q get firewall.z2m_block_quic.target)" = REJECT ]
+}
+
 quic_is_blocked() {
-    command -v uci >/dev/null 2>&1 || return 1
-    local tgt
-    tgt=$(uci -q get firewall.block_quic.target)
-    if [ "${tgt}" = "REJECT" ] || [ "${tgt}" = "DROP" ]; then
-        [ "$(uci -q get firewall.block_quic.enabled)" != "0" ] && return 0
-    fi
-    local i=0 name
-    while [ "${i}" -lt 50 ]; do
-        uci -q get "firewall.@rule[${i}]" >/dev/null 2>&1 || break
-        name=$(uci -q get "firewall.@rule[${i}].name")
-        if [ "${name}" = "Block-QUIC" ]; then
-            tgt=$(uci -q get "firewall.@rule[${i}].target")
-            if [ "${tgt}" = "REJECT" ] || [ "${tgt}" = "DROP" ]; then
-                [ "$(uci -q get "firewall.@rule[${i}].enabled")" != "0" ] && return 0
-            fi
-        fi
-        i=$((i + 1))
-    done
-    return 1
+    command -v uci >/dev/null 2>&1 && quic_owned_rule &&
+        [ "$(uci -q get firewall.z2m_block_quic.enabled)" != 0 ]
 }
 
-quic_block_enable() {
-    command -v uci >/dev/null 2>&1 || return 1
-    uci set firewall.block_quic=rule || return 1
-    uci set firewall.block_quic.name='Block-QUIC' || return 1
-    uci set firewall.block_quic.src='lan' || return 1
-    uci set firewall.block_quic.dest='wan' || return 1
-    uci set firewall.block_quic.proto='udp' || return 1
-    uci set firewall.block_quic.dest_port='443' || return 1
-    uci set firewall.block_quic.target='REJECT' || return 1
-    uci set firewall.block_quic.enabled='1' || return 1
-    uci commit firewall || return 1
-    if [ -x /etc/init.d/firewall ]; then
-        /etc/init.d/firewall reload >/dev/null 2>&1 || return 1
-    fi
-    return 0
+quic_reload() {
+    /etc/init.d/firewall reload >/dev/null 2>&1
 }
 
-quic_block_disable() {
-    command -v uci >/dev/null 2>&1 || return 1
-    local changed=0
-    if [ -n "$(uci -q get firewall.block_quic)" ]; then
-        uci delete firewall.block_quic || return 1
-        changed=1
+quic_change() (
+    local section=firewall.z2m_block_quic key backup
+    command -v uci >/dev/null 2>&1 || exit 1
+    if uci -q get "$section" >/dev/null 2>&1; then
+        quic_owned_rule || { tui_error "Правило изменено вручную. Оставляю его без изменений."; exit 1; }
+    elif [ "$1" = off ]; then
+        exit 0
     fi
-    local i=0 name
-    while [ "${i}" -lt 50 ]; do
-        uci -q get "firewall.@rule[${i}]" >/dev/null 2>&1 || break
-        name=$(uci -q get "firewall.@rule[${i}].name")
-        if [ "${name}" = "Block-QUIC" ]; then
-            # Only skip the index when the element really moved; otherwise a
-            # failed delete would keep the same rule at i forever.
-            if uci delete "firewall.@rule[${i}]" 2>/dev/null; then
-                changed=1
-                continue
-            fi
+    backup=$(mktemp "$Z2M_TMP/firewall.XXXXXX") || exit 1
+    uci export firewall > "$backup" && [ -s "$backup" ] || { rm -f "$backup"; exit 1; }
+    trap 'exit 1' INT TERM HUP
+    trap '
+        trap "" INT TERM HUP
+        if uci import firewall < "$backup" && uci commit firewall && quic_reload; then
+            rm -f "$backup"
+        else
+            tui_error "Не удалось восстановить firewall. Копия $backup"
         fi
-        i=$((i + 1))
-    done
-    if [ "${changed}" -eq 1 ]; then
-        uci commit firewall || return 1
-        if [ -x /etc/init.d/firewall ]; then
-            /etc/init.d/firewall reload >/dev/null 2>&1
-        fi
+    ' EXIT
+    if [ "$1" = off ]; then
+        uci delete "$section" || exit 1
+    else
+        uci set "$section=rule" || exit 1
+        for key in name=Z2M-Block-QUIC src=lan dest=wan proto=udp dest_port=443 target=REJECT enabled=1; do
+            uci set "$section.$key" || exit 1
+        done
     fi
-    return 0
-}
+    uci commit firewall && quic_reload || exit 1
+    trap - EXIT
+    rm -f "$backup"
+)
+
+quic_block_enable() { z2m_with_lock quic_change on; }
+quic_block_disable() { z2m_with_lock quic_change off; }
 
 quic_block_toggle() {
     if quic_is_blocked; then
@@ -99,7 +83,7 @@ quic_block_toggle() {
         esac
         tui_info "Включаем блокировку QUIC (REJECT UDP 443)..."
         if quic_block_enable; then
-            tui_success "Блокировка QUIC включена! YouTube в браузерах теперь мгновенно работает по TCP без буферизации."
+            tui_success "Правило Z2M для UDP 443 включено."
         else
             tui_error "Не удалось включить блокировку QUIC в firewall."
         fi
@@ -116,9 +100,9 @@ run_ports_menu() {
         cur_tcp=$(zapret_get_ports_tcp)
         cur_udp=$(zapret_get_ports_udp)
 
-        local quic_stat="${YELLOW}Разрешен (может замедлять YouTube)${NC}"
+        local quic_stat="${YELLOW}Правило Z2M выключено${NC}"
         if quic_is_blocked; then
-            quic_stat="${GREEN}Заблокирован (быстрый YouTube по TCP)${NC}"
+            quic_stat="${GREEN}Правило Z2M включено${NC}"
         fi
 
         printf "  %bТекущие порты TCP:%b %b%s%b\n" "${BOLD}" "${NC}" "${CYAN}" "${cur_tcp}" "${NC}"

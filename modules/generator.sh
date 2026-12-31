@@ -155,7 +155,7 @@ strategy_generator_worker() {
                 "${i}" "$(tui_pad "${c_name}" 32)" \
                 "${RED}" "$(tui_pad "Сбой" 12)" "${NC}" \
                 "${RED}" "$(tui_pad "Сбой" 12)" "${NC}" \
-                "${DGRAY}" "$(tui_pad "-" 8)" "${NC}" "${gw_safe}"
+                "${DGRAY}" "$(tui_pad "-" 8)" "${NC}" "${DGRAY}-${NC}"
             cand_scores_d="${cand_scores_d} ${i}:0"
             cand_scores_y="${cand_scores_y} ${i}:0"
             i=$(( i + 1 ))
@@ -168,7 +168,7 @@ strategy_generator_worker() {
                 "${i}" "$(tui_pad "${c_name}" 32)" \
                 "${RED}" "$(tui_pad "Сбой" 12)" "${NC}" \
                 "${RED}" "$(tui_pad "Сбой" 12)" "${NC}" \
-                "${DGRAY}" "$(tui_pad "-" 8)" "${NC}" "${gw_safe}"
+                "${DGRAY}" "$(tui_pad "-" 8)" "${NC}" "${DGRAY}-${NC}"
             cand_scores_d="${cand_scores_d} ${i}:0"
             cand_scores_y="${cand_scores_y} ${i}:0"
             i=$(( i + 1 ))
@@ -497,15 +497,12 @@ strategy_generator_worker() {
         return 1
     fi
 
-    z2m_transaction_commit
-
-    echo ""
-    tui_header "Итоговая персональная стратегия применена!"
-    tui_success "Discord профиль : ${win_d_name}"
-    tui_success "YouTube профиль : ${win_y_name}"
-
-    # Final verdict on the configuration that is now live: the score above is
-    # a prediction, this is what the user will actually experience.
+    local final_hosts
+    final_hosts=$(probe_lists2 "$DISCORD_PROBE_HOSTS" "$YOUTUBE_PROBE_HOSTS")
+    if ! printf '%s\n' "$final_hosts" | awk '{ok+=$1} END {exit !(NR == 2 && ok > 0)}'; then
+        tui_error "Итоговая проверка хостов не прошла. Возвращаю исходные настройки."
+        return 1
+    fi
     local final_video final_ok final_kbps
     final_video=$(probe_youtube_video)
     final_ok=$(echo "${final_video}" | awk '{print $1 + 0}')
@@ -514,10 +511,16 @@ strategy_generator_worker() {
         tui_success "Видео YouTube   : воспроизводится (${final_kbps} КБ/с)"
     else
         tui_error "Видео YouTube   : НЕ воспроизводится (${final_kbps} КБ/с)"
-        tui_warn "Стратегия открывает сайт YouTube, но поток видео провайдер режет/душит."
-        tui_info "Перебор TLS-бандлов это не лечит. Включите блок QUIC (z2m -q, меню 5, UDP 443) и повторите; DoH — пункт 6."
+        if [ "$base_v_ok" = 1 ]; then
+            tui_error "Исходная конфигурация проходила проверку видео. Выполняю откат."
+            return 1
+        fi
     fi
 
+    z2m_transaction_commit
+    tui_header "Итоговая персональная стратегия применена!"
+    tui_success "Discord профиль — $win_d_name"
+    tui_success "YouTube профиль — $win_y_name"
     tui_info "Voice Discord   : STUN + IP Discovery (голос проверяется в приложении)"
     tui_info "Конфигурация успешно сохранена и применена."
     echo ""

@@ -85,7 +85,7 @@ zapret_get_installed_version() {
 # "run on boot". NFQWS2_ENABLE is the package's "daemon allowed" gate, so it is
 # set here; run_on_boot stays untouched.
 zapret_start() {
-    zapret_set_daemon_enabled 1
+    zapret_set_daemon_enabled 1 || return 1
 
     if [ -f "${ZAPRET2_SYNC}" ]; then
         chmod +x "${ZAPRET2_SYNC}" 2>/dev/null
@@ -118,7 +118,7 @@ zapret_start() {
 zapret_stop() {
     # Forbid the daemon so a concurrent init restart cannot bring it back.
     # Autostart (run_on_boot) is controlled separately.
-    zapret_set_daemon_enabled 0
+    zapret_set_daemon_enabled 0 || return 1
 
     local init_script=""
     if [ -x "${ZAPRET2_INIT}" ]; then
@@ -141,15 +141,7 @@ zapret_stop() {
         i=$(( i + 1 ))
     done
 
-    # If init script failed to stop background daemons, kill them cleanly
-    if zapret_is_running; then
-        killall nfqws2 nfqws 2>/dev/null
-        sleep 1
-        if zapret_is_running; then
-            killall -9 nfqws2 nfqws 2>/dev/null
-        fi
-    fi
-
+    # Never signal unrelated instances by process name.
     if ! zapret_is_running; then
         return 0
     fi
@@ -159,7 +151,7 @@ zapret_stop() {
 zapret_restart() {
     # A previous "stop" closes the package's daemon gate (NFQWS2_ENABLE=0).
     # Restart means "run it again": reopen the gate, leave autostart untouched.
-    zapret_set_daemon_enabled 1
+    zapret_set_daemon_enabled 1 || return 1
 
     if [ -f "${ZAPRET2_SYNC}" ]; then
         chmod +x "${ZAPRET2_SYNC}" 2>/dev/null
@@ -191,13 +183,27 @@ zapret_restart() {
 
 zapret_get_opt() {
     local val=""
-    if command -v uci >/dev/null 2>&1 && [ -f "${UCI_CONFIG}" ]; then
-        val="$(uci -q get "${UCI_SECTION}.NFQWS2_OPT")"
+    if command -v uci >/dev/null 2>&1 && [ -f "$UCI_CONFIG" ]; then
+        val=$(uci -q get "$UCI_SECTION.NFQWS2_OPT")
+        if [ -n "$val" ]; then printf '%s\n' "$val"; return 0; fi
     fi
-    if [ -z "${val}" ] && [ -f "${ZAPRET2_CONFIG}" ]; then
-        val="$(grep "^NFQWS2_OPT=" "${ZAPRET2_CONFIG}" 2>/dev/null | cut -d'=' -f2- | sed 's/^"//; s/"$//')"
-    fi
-    echo "${val}"
+    [ -f "$ZAPRET2_CONFIG" ] || return 0
+    # Read literal assignments without executing the router configuration.
+    awk '
+        !q && /^[[:space:]]*(export[[:space:]]+)?NFQWS2_OPT=/ {
+            sub(/^[^=]*=[[:space:]]*/, "")
+            q = substr($0,1,1)
+            if (q != "\"" && q != "\047") { value=$0; q=""; next }
+            value=""; $0=substr($0,2)
+        }
+        q {
+            end=index($0,q)
+            if (end) { $0=substr($0,1,end-1); q="" }
+            sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "")
+            if (length($0)) value=value (length(value) ? " " : "") $0
+        }
+        END { if (q) exit 1; print value }
+    ' "$ZAPRET2_CONFIG"
 }
 
 # NFQWS2_OPT is written into a double-quoted shell assignment in
@@ -217,17 +223,27 @@ zapret_opt_is_safe() {
 # Write NFQWS2_OPT safely to /opt/zapret2/config
 # - Handles multiline values by discarding continuation lines up to the closing quote
 # - Passes replacement value via ENVIRON to prevent awk -v backslash unescaping
+# Keep permissions and symlinks. Rename on the target filesystem only after validation.
+zapret_edit_config() {
+    local target tmp rc=1
+    target=$(readlink -f "$ZAPRET2_CONFIG") || return 1
+    sh -n "$target" 2>/dev/null || return 1
+    tmp=$(mktemp "$target.XXXXXX") || return 1
+    if cp -p "$target" "$tmp" && awk "$@" "$target" > "$tmp" &&
+        sh -n "$tmp" && mv -f "$tmp" "$target"; then
+        rc=0
+    fi
+    [ "$rc" = 0 ] || rm -f "$tmp"
+    return "$rc"
+}
+
 zapret_write_opt_to_config() {
     local opt_val="$1"
     [ -f "${ZAPRET2_CONFIG}" ] || return 0
 
     # Reject shell metacharacters instead of silently changing a user value.
     zapret_opt_is_safe "${opt_val}" || return 1
-    z2m_prepare_runtime || return 1
-    local tmp_cfg
-    tmp_cfg=$(mktemp "${Z2M_TMP}/cfg.XXXXXX") || return 1
-
-    Z2M_NEW_OPT="${opt_val}" awk '
+    Z2M_NEW_OPT="$opt_val" zapret_edit_config '
         BEGIN {
             found = 0
             in_q = 0
@@ -262,25 +278,19 @@ zapret_write_opt_to_config() {
             print
         }
         END {
+            if (in_q) exit 1
             if (!found) {
                 print "NFQWS2_OPT=\"" ENVIRON["Z2M_NEW_OPT"] "\""
             }
         }
-    ' "${ZAPRET2_CONFIG}" > "${tmp_cfg}" && cat "${tmp_cfg}" > "${ZAPRET2_CONFIG}"
-    local write_rc=$?
-    rm -f "${tmp_cfg}" 2>/dev/null
-    return "${write_rc}"
+    '
 }
 
 # Write NFQWS2_ENABLE safely to /opt/zapret2/config
 zapret_write_enable_to_config() {
     local enable_val="$1"
     [ -f "${ZAPRET2_CONFIG}" ] || return 0
-    z2m_prepare_runtime || return 1
-    local tmp_cfg
-    tmp_cfg=$(mktemp "${Z2M_TMP}/cfg_en.XXXXXX") || return 1
-
-    Z2M_NEW_ENABLE="${enable_val}" awk '
+    Z2M_NEW_ENABLE="$enable_val" zapret_edit_config '
         BEGIN { found = 0 }
         /^[[:space:]]*(export[[:space:]]+)?NFQWS2_ENABLE=/ {
             found = 1
@@ -295,10 +305,7 @@ zapret_write_enable_to_config() {
                 print "NFQWS2_ENABLE=\"" ENVIRON["Z2M_NEW_ENABLE"] "\""
             }
         }
-    ' "${ZAPRET2_CONFIG}" > "${tmp_cfg}" && cat "${tmp_cfg}" > "${ZAPRET2_CONFIG}"
-    local write_rc=$?
-    rm -f "${tmp_cfg}" 2>/dev/null
-    return "${write_rc}"
+    '
 }
 
 # The package gates the daemon itself with NFQWS2_ENABLE (standard_mode_nfqws
@@ -307,15 +314,15 @@ zapret_write_enable_to_config() {
 # able to run the daemon without turning autostart back on.
 zapret_set_daemon_enabled() {
     local enable="${1:-1}"
-    local rc=0
-    if command -v uci >/dev/null 2>&1 && [ -f "${UCI_CONFIG}" ]; then
-        uci set "${UCI_SECTION}.NFQWS2_ENABLE=${enable}" || rc=1
-        uci commit zapret2 2>/dev/null || rc=1
+    if command -v uci >/dev/null 2>&1 && [ -f "$UCI_CONFIG" ]; then
+        if [ "$(uci -q get "$UCI_SECTION.NFQWS2_ENABLE")" != "$enable" ]; then
+            uci set "$UCI_SECTION.NFQWS2_ENABLE=$enable" || return 1
+            [ "${defer_zapret_commit:-0}" = 1 ] || uci commit zapret2 || return 1
+        fi
     fi
-    if [ -f "${ZAPRET2_CONFIG}" ]; then
-        zapret_write_enable_to_config "${enable}" || rc=1
+    if [ -f "$ZAPRET2_CONFIG" ] && ! grep -Fxq "NFQWS2_ENABLE=\"$enable\"" "$ZAPRET2_CONFIG"; then
+        zapret_write_enable_to_config "$enable" || return 1
     fi
-    [ "${rc}" -eq 0 ] || return 1
     return 0
 }
 
@@ -396,7 +403,9 @@ zapret_backup_config() {
     zapret_ensure_config || true
     local backup_file
     backup_file=$(mktemp -d "${Z2M_TMP}/snapshot.XXXXXX") || return 1
-    zapret_status > "${backup_file}/status"
+    local status=stopped
+    zapret_is_running && status=running
+    printf '%s\n' "$status" > "$backup_file/status" || { rm -r "$backup_file"; return 1; }
     if command -v uci >/dev/null 2>&1 && [ -f "${UCI_CONFIG}" ]; then
         if ! uci export zapret2 > "${backup_file}/uci" 2>/dev/null; then
             rm -r "${backup_file}"
@@ -418,21 +427,13 @@ zapret_backup_config() {
             rm -r "${backup_file}"; return 1;
         }
     fi
-    if [ -f "${ZAPRET2_DIR}/.z2m-doh-fix" ]; then
-        cp -p "${ZAPRET2_DIR}/.z2m-doh-fix" "${backup_file}/doh-fix" || {
-            rm -r "${backup_file}"; return 1;
+    local item
+    for item in doh-fix flowseal-gamefilter ports-manual vpn-ports ws-keepalive; do
+        [ -f "$ZAPRET2_DIR/.z2m-$item" ] || continue
+        cp -p "$ZAPRET2_DIR/.z2m-$item" "$backup_file/$item" || {
+            rm -r "$backup_file"; return 1;
         }
-    fi
-    if [ -f "${ZAPRET2_DIR}/.z2m-flowseal-gamefilter" ]; then
-        cp -p "${ZAPRET2_DIR}/.z2m-flowseal-gamefilter" "${backup_file}/flowseal-gamefilter" || {
-            rm -r "${backup_file}"; return 1;
-        }
-    fi
-    if [ -f "${ZAPRET2_DIR}/.z2m-ports-manual" ]; then
-        cp -p "${ZAPRET2_DIR}/.z2m-ports-manual" "${backup_file}/ports-manual" || {
-            rm -r "${backup_file}"; return 1;
-        }
-    fi
+    done
     echo "${backup_file}"
 }
 
@@ -444,10 +445,15 @@ zapret_log_hint() {
     [ "${Z2M_LOG_HINT_SHOWN:-0}" = 1 ] && return 0
     command -v logread >/dev/null 2>&1 || return 0
     local lines
-    lines=$(logread 2>/dev/null | grep -iE 'nfqws|zapret' | tail -n 6)
+    # LuCI logs "accepted login ... /admin/services/zapret2/settings" through
+    # uhttpd as daemon.err; it mentions zapret only in the URL and is not a
+    # service error. Filter it so the hint shows the actual nfqws message.
+    lines=$(logread 2>/dev/null | grep -iE 'nfqws|zapret' \
+        | grep -viE 'luci:|/admin/services/zapret' | tail -n 6)
     [ -n "${lines}" ] || return 0
     Z2M_LOG_HINT_SHOWN=1
-    printf '%s\n' "${lines}" >&2
+    # Progress lines have no trailing newline; drop the current line first.
+    printf '\r\033[K%s\n' "${lines}" >&2
 }
 
 # Stop using the current custom script before replacing it, so its firewall
@@ -479,22 +485,14 @@ zapret_restore_config() {
     if [ -d "${backup_file}/discord-state" ]; then
         cp -Rp "${backup_file}/discord-state" "${ZAPRET2_DIR}/.z2m-discord" || { rc=1; failed="${failed} discord"; }
     fi
-    rm -f "${ZAPRET2_DIR}/.z2m-doh-fix" || { rc=1; failed="${failed} doh"; }
-    if [ -f "${backup_file}/doh-fix" ]; then
-        cp -p "${backup_file}/doh-fix" "${ZAPRET2_DIR}/.z2m-doh-fix" || { rc=1; failed="${failed} doh"; }
-    fi
-    rm -f "${ZAPRET2_DIR}/.z2m-flowseal-gamefilter" || { rc=1; failed="${failed} flowseal-gamefilter"; }
-    if [ -f "${backup_file}/flowseal-gamefilter" ]; then
-        cp -p "${backup_file}/flowseal-gamefilter" "${ZAPRET2_DIR}/.z2m-flowseal-gamefilter" || {
-            rc=1; failed="${failed} flowseal-gamefilter";
-        }
-    fi
-    rm -f "${ZAPRET2_DIR}/.z2m-ports-manual" || { rc=1; failed="${failed} ports-manual"; }
-    if [ -f "${backup_file}/ports-manual" ]; then
-        cp -p "${backup_file}/ports-manual" "${ZAPRET2_DIR}/.z2m-ports-manual" || {
-            rc=1; failed="${failed} ports-manual";
-        }
-    fi
+    local item
+    for item in doh-fix flowseal-gamefilter ports-manual vpn-ports ws-keepalive; do
+        if [ -f "$backup_file/$item" ]; then
+            cp -p "$backup_file/$item" "$ZAPRET2_DIR/.z2m-$item" || { rc=1; failed="$failed $item"; }
+        else
+            rm -f "$ZAPRET2_DIR/.z2m-$item" || { rc=1; failed="$failed $item"; }
+        fi
+    done
     if [ "$(cat "${backup_file}/status")" = running ]; then
         # nfqws2 can need a moment after a crash; one retry covers a slow start
         # without leaving the user with a stopped service and a scary message.
@@ -528,84 +526,73 @@ z2m_proc_starttime() {
     sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | awk '{ print $20 }'
 }
 
-# The lock holder is alive only if its recorded PID still exists and was not
-# reused by another process. A lock without a recorded PID is a leftover from
-# a crashed run or an older manager version and is always treated as stale.
-z2m_lock_holder_alive() {
-    local lock_dir="$1" pid start cur comm
-    pid=$(cat "${lock_dir}/pid" 2>/dev/null)
-    case "${pid}" in ''|*[!0-9]*) return 1 ;; esac
-    kill -0 "${pid}" 2>/dev/null || return 1
-    cur=$(z2m_proc_starttime "${pid}")
-    start=$(cat "${lock_dir}/start" 2>/dev/null)
-    [ -n "${start}" ] && [ -n "${cur}" ] && [ "${start}" != "${cur}" ] && return 1
-    if [ -r "/proc/${pid}/cmdline" ]; then
-        comm=$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null)
-        case "${comm}" in
-            *zapret*|*z2m*|*zsm*|*sh*|*ash*|*bash*) ;;
-            *) return 1 ;;
-        esac
+# Use the kernel lock where available. On minimal systems publish a complete PID
+# record atomically, so a second invocation cannot mistake a new lock for a stale one.
+z2m_with_lock() {
+    if [ "${Z2M_LOCKED:-0}" = 1 ]; then "$@"; return $?; fi
+    z2m_prepare_runtime || return 1
+    z2m_locked_call "$@" 8>>"$Z2M_TMP/operation.flock"
+}
+
+z2m_locked_call() {
+    local lock="$Z2M_TMP/operation.lock" owner pid="" start="" current rc
+    if command -v flock >/dev/null 2>&1; then
+        flock -n 8 || { printf 'Другая операция уже выполняется.\n' >&2; return 1; }
     fi
-    return 0
+    if [ -d "$lock" ]; then
+        # Older releases used a directory with separate PID and start files.
+        pid=$(cat "$lock/pid" 2>/dev/null)
+        start=$(cat "$lock/start" 2>/dev/null)
+    elif [ -f "$lock" ]; then
+        read -r pid start < "$lock" || return 1
+    fi
+    if [ -e "$lock" ]; then
+        case "$pid" in
+            ''|*[!0-9]*) ;;
+            *)
+                if [ "$pid" != "$$" ] && kill -0 "$pid" 2>/dev/null; then
+                    current=$(z2m_proc_starttime "$pid")
+                    if [ -z "$current" ] || [ -z "$start" ] || [ "$current" = "$start" ]; then
+                        printf 'Другая операция уже выполняется (PID %s).\n' "$pid" >&2
+                        return 1
+                    fi
+                fi ;;
+        esac
+        if [ -d "$lock" ]; then
+            rm -f "$lock/pid" "$lock/start" && rmdir "$lock" || return 1
+        else
+            rm -f "$lock" || return 1
+        fi
+    fi
+    owner=$(mktemp "$Z2M_TMP/owner.XXXXXX") || return 1
+    if ! printf '%s %s\n' "$$" "$(z2m_proc_starttime "$$")" > "$owner" ||
+        ! ln "$owner" "$lock" 2>/dev/null; then
+        rm -f "$owner"
+        return 1
+    fi
+    rm -f "$owner"
+    local Z2M_LOCKED=1
+    "$@" 8>&-
+    rc=$?
+    rm -f "$lock"
+    return "$rc"
 }
 
 z2m_run_guarded() {
-    [ "${Z2M_GUARDED:-0}" = 1 ] && { "$@"; return $?; }
-    z2m_prepare_runtime || return 1
-    local runtime="${Z2M_TMP}" saved_traps worker rc signal_rc=0 backup work trap_file
-    trap_file="${runtime}/traps.$$"
-    trap > "${trap_file}" 2>/dev/null
-    saved_traps=$(cat "${trap_file}" 2>/dev/null)
-    rm -f "${trap_file}" 2>/dev/null
-    mkdir "${runtime}/operation.lock" 2>/dev/null || {
-        local lock_pid
-        lock_pid=$(cat "${runtime}/operation.lock/pid" 2>/dev/null)
-        if [ "${lock_pid}" = "$$" ]; then
-            # The lock was left by a previous interrupted command in THIS very shell session.
-            # A single-threaded shell cannot be running another operation concurrently.
-            rm -r "${runtime}/operation.lock" 2>/dev/null
-        elif z2m_lock_holder_alive "${runtime}/operation.lock"; then
-            if [ -t 0 ] && [ "${Z2M_NONINTERACTIVE:-0}" != "1" ]; then
-                local holder_cmd=""
-                [ -r "/proc/${lock_pid}/cmdline" ] && \
-                    holder_cmd=$(tr '\0' ' ' < "/proc/${lock_pid}/cmdline" 2>/dev/null)
-                printf 'Обнаружена активная блокировка: %s/operation.lock (PID %s)\n' "${runtime}" "${lock_pid}" >&2
-                [ -z "${holder_cmd}" ] || printf 'Держит: %s\n' "${holder_cmd}" >&2
-                local ans
-                ans=$(tui_prompt "Снять блокировку принудительно? Старый процесс продолжит работу [y/N]" "N")
-                case "${ans}" in
-                    y|Y|yes|YES)
-                        rm -r "${runtime}/operation.lock" 2>/dev/null
-                        ;;
-                    *)
-                        return 1
-                        ;;
-                esac
-            else
-                printf 'Другая операция уже выполняется: %s/operation.lock (PID %s)\n' \
-                    "${runtime}" "${lock_pid}" >&2
-                return 1
-            fi
-        else
-            # Holder died (SIGKILL, closed terminal, power loss): the lock is stale.
-            printf 'Обнаружена блокировка от завершённого процесса — удаляю: %s/operation.lock\n' \
-                "${runtime}" >&2
-            rm -r "${runtime}/operation.lock" 2>/dev/null
-        fi
-        mkdir "${runtime}/operation.lock" 2>/dev/null || {
-            printf 'Другая операция уже выполняется: %s/operation.lock\n' "${runtime}" >&2
-            return 1
-        }
-    }
-    printf '%s\n' "$$" > "${runtime}/operation.lock/pid"
-    z2m_proc_starttime "$$" > "${runtime}/operation.lock/start" 2>/dev/null
-    work=$(mktemp -d "${runtime}/operation.XXXXXX") || {
-        rm -r "${runtime}/operation.lock" 2>/dev/null; return 1;
-    }
+    if [ "${Z2M_GUARDED:-0}" = 1 ]; then "$@"; return $?; fi
+    z2m_with_lock z2m_guard_worker "$@"
+}
+
+z2m_guard_worker() {
+    local runtime="$Z2M_TMP" saved_traps worker rc signal_rc=0 backup work
+    zapret_repair_config || return 1
+    work=$(mktemp -d "$runtime/operation.XXXXXX") || return 1
+    trap > "$work/traps"
+    saved_traps=$(cat "$work/traps")
     local Z2M_TMP="${work}"
     export Z2M_TMP
     backup=$(zapret_backup_config) || {
-        rm -r "${work}" "${runtime}/operation.lock" 2>/dev/null; return 1;
+        rm -r "$work" 2>/dev/null; return 1;
     }
     trap 'signal_rc=130; [ -z "${worker:-}" ] || kill -TERM "${worker}" 2>/dev/null' INT
     trap 'signal_rc=143; [ -z "${worker:-}" ] || kill -TERM "${worker}" 2>/dev/null' TERM
@@ -613,6 +600,7 @@ z2m_run_guarded() {
     (
         export Z2M_GUARDED=1
         Z2M_TRANSACTION_COMMITTED=0
+        Z2M_DIRTY=0
         trap 'exit 143' TERM
         trap 'exit 129' HUP
         trap 'exit 130' INT
@@ -628,10 +616,13 @@ z2m_run_guarded() {
         rc=$?
         kill -0 "${worker}" 2>/dev/null || break
     done
-    rm -r "${runtime}/operation.lock" 2>/dev/null
     trap - INT TERM HUP
     eval "${saved_traps}"
-    if [ -f "${work}/recovery-failed" ]; then
+    if [ ! -f "$work/finished" ]; then
+        printf 'Операция прервана. Сохранены данные восстановления в %s\n' "$work" >&2
+        : > "$work/recovery-failed"
+        rc=1
+    elif [ -f "$work/recovery-failed" ]; then
         rc=1
     else
         rm -r "${work}" 2>/dev/null
@@ -644,29 +635,30 @@ z2m_guard_finish() {
     local rc="$1"
     trap - EXIT
     trap '' INT TERM HUP
-    if [ "${Z2M_TRANSACTION_COMMITTED:-0}" -ne 1 ]; then
+    if [ "$Z2M_DIRTY" = 1 ] && [ "$Z2M_TRANSACTION_COMMITTED" != 1 ]; then
         if ! zapret_restore_config "${backup}"; then
-            : > "${Z2M_TMP}/recovery-failed"
+            : > "${Z2M_TMP}/recovery-failed" || exit 1
             rc=1
         fi
     fi
-    exit "${rc}"
+    : > "$Z2M_TMP/finished" || rc=1
+    exit "$rc"
 }
 
 z2m_transaction_commit() {
     Z2M_TRANSACTION_COMMITTED=1
 }
 
-# Repair corrupted /opt/zapret2/config caused by unescaped nested double quotes
+# Preserve ambiguous input rather than guessing which settings belong to a value.
 zapret_repair_config() {
-    if [ -f "${ZAPRET2_CONFIG}" ]; then
-        if ! sh -n "${ZAPRET2_CONFIG}" 2>/dev/null; then
-            local raw_opt
-            raw_opt=$(zapret_get_opt | tr -d '"')
-            [ -z "${raw_opt}" ] && raw_opt=$(grep "^NFQWS2_OPT=" "${ZAPRET2_CONFIG}" 2>/dev/null | sed 's/^NFQWS2_OPT=//' | tr -d '"')
-            zapret_write_opt_to_config "${raw_opt}"
-        fi
-    fi
+    [ -f "$ZAPRET2_CONFIG" ] || return 0
+    sh -n "$ZAPRET2_CONFIG" 2>/dev/null && return 0
+    # An unclosed quote makes the boundary between the option and the next key ambiguous.
+    local copy
+    copy=$(mktemp "$ZAPRET2_CONFIG.broken.XXXXXX") || return 1
+    cp -p "$ZAPRET2_CONFIG" "$copy" || return 1
+    printf 'Конфигурация повреждена. Исходный файл не изменён. Копия %s\n' "$copy" >&2
+    return 1
 }
 
 zapret_get_ports_tcp() {
@@ -718,13 +710,10 @@ zapret_write_ports_tcp_keepalive() {
         else
             uci set "${UCI_SECTION}.NFQWS2_PORTS_TCP_KEEPALIVE=0" || rc=1
         fi
-        uci commit zapret2 2>/dev/null || rc=1
+        [ "${defer_zapret_commit:-0}" = 1 ] || uci commit zapret2 || rc=1
     fi
     if [ -f "${ZAPRET2_CONFIG}" ]; then
-        z2m_prepare_runtime || return 1
-        local tmp_keepalive
-        tmp_keepalive=$(mktemp "${Z2M_TMP}/keepalive.XXXXXX") || return 1
-        Z2M_KEEPALIVE="${val}" awk '
+        Z2M_KEEPALIVE="$val" zapret_edit_config '
             BEGIN {
                 line = "NFQWS2_PORTS_TCP_KEEPALIVE=\"" ENVIRON["Z2M_KEEPALIVE"] "\""
                 seen = 0
@@ -732,11 +721,26 @@ zapret_write_ports_tcp_keepalive() {
             /^NFQWS2_PORTS_TCP_KEEPALIVE=/ { print line; seen = 1; next }
             { print }
             END { if (!seen) print line }
-        ' "${ZAPRET2_CONFIG}" > "${tmp_keepalive}" &&
-            cat "${tmp_keepalive}" > "${ZAPRET2_CONFIG}" || rc=1
-        rm -f "${tmp_keepalive}" 2>/dev/null
+        ' || rc=1
     fi
     return "${rc}"
+}
+
+# Only restore values we changed. An intervening manual edit wins.
+zapret_ws_keepalive() {
+    local desired="$1" file="$ZAPRET2_DIR/.z2m-ws-keepalive" cur previous
+    cur=$(zapret_get_ports_tcp_keepalive)
+    if [ -n "$desired" ]; then
+        [ "$cur" != "$desired" ] || return 0
+        printf '%s\n' "$cur" > "$file" || return 1
+        zapret_write_ports_tcp_keepalive "$desired"
+    elif [ -f "$file" ]; then
+        read -r previous < "$file" || return 1
+        if [ "$cur" = 443 ] && [ "$cur" != "$previous" ]; then
+            zapret_write_ports_tcp_keepalive "$previous" || return 1
+        fi
+        rm -f "$file"
+    fi
 }
 
 zapret_set_ports() {
@@ -758,10 +762,13 @@ zapret_set_ports() {
 
 zapret_apply_ports() {
     zapret_set_ports "$@" || return $?
+    # Distinguish an explicit edit from a temporary port expansion by a preset.
+    echo manual > "$ZAPRET2_DIR/.z2m-ports-manual" || return 1
     z2m_transaction_commit
 }
 
 zapret_set_ports_raw() {
+    Z2M_DIRTY=1
     local tcp_ports="$1"
     local udp_ports="$2"
 
@@ -771,21 +778,23 @@ zapret_set_ports_raw() {
     zapret_validate_ports "${tcp_ports}" || return 2
     zapret_validate_ports "${udp_ports}" || return 2
 
-    local rc=0 wrote=0
+    zapret_write_ports "$tcp_ports" "$udp_ports" || return 1
+    : > "$ZAPRET2_DIR/.z2m-ports-manual" || return 1
+    zapret_restart
+}
 
+zapret_write_ports() {
+    local tcp_ports="$1" udp_ports="$2" rc=0 wrote=0
     if command -v uci >/dev/null 2>&1 && [ -f "${UCI_CONFIG}" ]; then
         uci set "${UCI_SECTION}.NFQWS2_PORTS_TCP=${tcp_ports}" || rc=1
         uci set "${UCI_SECTION}.NFQWS2_PORTS_UDP=${udp_ports}" || rc=1
         wrote=1
-        uci commit zapret2 2>/dev/null || rc=1
+        [ "${defer_zapret_commit:-0}" = 1 ] || uci commit zapret2 || rc=1
     fi
 
     if [ -f "${ZAPRET2_CONFIG}" ]; then
         wrote=1
-        local tmp_ports
-        z2m_prepare_runtime || return 1
-        tmp_ports=$(mktemp "${Z2M_TMP}/ports.XXXXXX") || return 1
-        Z2M_TCP="${tcp_ports}" Z2M_UDP="${udp_ports}" awk '
+        Z2M_TCP="$tcp_ports" Z2M_UDP="$udp_ports" zapret_edit_config '
             BEGIN {
                 tcp = "NFQWS2_PORTS_TCP=\"" ENVIRON["Z2M_TCP"] "\""
                 udp = "NFQWS2_PORTS_UDP=\"" ENVIRON["Z2M_UDP"] "\""
@@ -802,15 +811,9 @@ zapret_set_ports_raw() {
                 if (!seen_tcp) print tcp
                 if (!seen_udp) print udp
             }
-        ' "${ZAPRET2_CONFIG}" > "${tmp_ports}" && cat "${tmp_ports}" > "${ZAPRET2_CONFIG}" || rc=1
-        rm -f "${tmp_ports}" 2>/dev/null
+        ' || rc=1
     fi
-
-    [ "${rc}" -eq 0 ] && [ "${wrote}" -eq 1 ] || return 1
-    # From now on these are the user's explicit ports: do not "fix" them on the
-    # next strategy apply (see zapret_ensure_full_ports).
-    : > "${ZAPRET2_DIR}/.z2m-ports-manual" 2>/dev/null
-    zapret_restart
+    [ "$rc" -eq 0 ] && [ "$wrote" -eq 1 ]
 }
 
 # Validate a comma-separated list of ports and inclusive ranges.
@@ -832,7 +835,6 @@ zapret_validate_ports() {
 
 zapret_ensure_full_ports() {
     local cur_tcp cur_udp changed=0
-    local rc=0 wrote=0
     # A manual choice (menu 5) is authoritative, even if it is the minimal set.
     [ -f "${ZAPRET2_DIR}/.z2m-ports-manual" ] && return 0
     cur_tcp=$(zapret_get_ports_tcp)
@@ -850,41 +852,7 @@ zapret_ensure_full_ports() {
         changed=1
     fi
 
-    if [ "${changed}" -eq 1 ]; then
-        if command -v uci >/dev/null 2>&1 && [ -f "${UCI_CONFIG}" ]; then
-            uci set "${UCI_SECTION}.NFQWS2_PORTS_TCP=${cur_tcp}" || rc=1
-            uci set "${UCI_SECTION}.NFQWS2_PORTS_UDP=${cur_udp}" || rc=1
-            wrote=1
-            uci commit zapret2 2>/dev/null || rc=1
-        fi
-        if [ -f "${ZAPRET2_CONFIG}" ]; then
-            wrote=1
-            local tmp_ports
-            z2m_prepare_runtime || return 1
-            tmp_ports=$(mktemp "${Z2M_TMP}/ports.XXXXXX") || return 1
-            Z2M_TCP="${cur_tcp}" Z2M_UDP="${cur_udp}" awk '
-                BEGIN {
-                    tcp = "NFQWS2_PORTS_TCP=\"" ENVIRON["Z2M_TCP"] "\""
-                    udp = "NFQWS2_PORTS_UDP=\"" ENVIRON["Z2M_UDP"] "\""
-                    old_tcp = "NFQWS_PORTS_TCP=\"" ENVIRON["Z2M_TCP"] "\""
-                    old_udp = "NFQWS_PORTS_UDP=\"" ENVIRON["Z2M_UDP"] "\""
-                    seen_tcp = seen_udp = 0
-                }
-                /^NFQWS2_PORTS_TCP=/ { print tcp; seen_tcp = 1; next }
-                /^NFQWS2_PORTS_UDP=/ { print udp; seen_udp = 1; next }
-                /^NFQWS_PORTS_TCP=/ { print old_tcp; next }
-                /^NFQWS_PORTS_UDP=/ { print old_udp; next }
-                { print }
-                END {
-                    if (!seen_tcp) print tcp
-                    if (!seen_udp) print udp
-                }
-            ' "${ZAPRET2_CONFIG}" > "${tmp_ports}" && cat "${tmp_ports}" > "${ZAPRET2_CONFIG}" || rc=1
-            rm -f "${tmp_ports}" 2>/dev/null
-        fi
-        [ "${rc}" -eq 0 ] && [ "${wrote}" -eq 1 ] || return 1
-    fi
-    return 0
+    [ "$changed" = 0 ] || zapret_write_ports "$cur_tcp" "$cur_udp"
 }
 
 # Apply new NFQWS2_OPT to OpenWrt UCI and restart service
@@ -898,6 +866,7 @@ zapret_set_opt() {
     fi
     local opt_backup
     opt_backup=$(zapret_backup_config) || return 1
+    Z2M_DIRTY=1
     if zapret_set_opt_raw "$@"; then
         rm -r "${opt_backup}"
         return 0
@@ -919,7 +888,7 @@ zapret_set_opt_raw() {
     local keepalive_tcp="${2-__unset__}"
     [ -n "${new_opt}" ] || return 2
     zapret_opt_is_safe "${new_opt}" || return 2
-    local rc=0
+    local rc=0 defer_zapret_commit=1
 
     # Without the flat config nothing can start: fail here instead of writing a
     # half-config and letting the init script report "Wrong main config".
@@ -927,7 +896,7 @@ zapret_set_opt_raw() {
 
     # The daemon may have been disabled by "stop": allow it again for this
     # apply without touching autostart on boot.
-    zapret_set_daemon_enabled 1 || rc=1
+    zapret_set_daemon_enabled 1 || return 1
 
     # Automatically ensure full ports are active so Discord and Web traffic are intercepted
     zapret_ensure_full_ports || return 1
@@ -935,9 +904,13 @@ zapret_set_opt_raw() {
     # WS (wssize_first_retry) needs full TCP interception for port 443. The
     # optional second argument lets the caller set/clear it atomically with the
     # option; callers that do not pass it keep the existing value untouched.
-    if [ "${keepalive_tcp}" != "__unset__" ] &&
-       [ "${keepalive_tcp}" != "$(zapret_get_ports_tcp_keepalive)" ]; then
-        zapret_write_ports_tcp_keepalive "${keepalive_tcp}" || rc=1
+    if [ "$keepalive_tcp" != "__unset__" ]; then
+        zapret_ws_keepalive "$keepalive_tcp" || return 1
+    elif [ -f "$ZAPRET2_DIR/.z2m-ws-keepalive" ]; then
+        case "$new_opt" in
+            *--lua-desync=wssize_first_retry*) ;;
+            *) zapret_ws_keepalive "" || return 1 ;;
+        esac
     fi
 
     if command -v uci >/dev/null 2>&1 && [ -f "${UCI_CONFIG}" ]; then
@@ -952,6 +925,7 @@ zapret_set_opt_raw() {
 
     # Restart service and let nfqws2 arm its rules before probing.
     # The settle time is tunable (Z2M_RESTART_SETTLE, default 1s).
+    defer_zapret_commit=0
     zapret_restart || return 1
     sleep "${Z2M_RESTART_SETTLE:-1}"
     zapret_is_running
@@ -967,7 +941,7 @@ zapret_sync_fake_blobs() {
     if [ -d "${src_dir}" ]; then
         for f in "${src_dir}"/*.bin; do
             [ -f "${f}" ] || continue
-            cp -f "${f}" "${dst_dir}/" 2>/dev/null || return 1
+            [ -f "$dst_dir/${f##*/}" ] || cp "$f" "$dst_dir/" || return 1
         done
         chmod 644 "${dst_dir}"/*.bin 2>/dev/null || true
     fi
@@ -993,21 +967,6 @@ zapret_sync_hostlists() {
             cp -f "${f}" "${dst_dir}/" 2>/dev/null || return 1
         done
         chmod 644 "${dst_dir}"/*.txt 2>/dev/null || true
-    fi
-    return 0
-}
-
-# Synchronize bundled custom scripts into /opt/zapret2/init.d/openwrt/custom.d
-zapret_sync_custom_scripts() {
-    local src_file="${Z2M_DIR}/templates/50-script.sh"
-    local dst_dir="${ZAPRET2_DIR}/init.d/openwrt/custom.d"
-
-    mkdir -p "${dst_dir}" 2>/dev/null
-
-    # Installation/bootstrap must never replace an existing user script.
-    if [ -f "${src_file}" ] && [ ! -e "${dst_dir}/50-script.sh" ] && [ ! -L "${dst_dir}/50-script.sh" ]; then
-        cp -f "${src_file}" "${dst_dir}/50-script.sh" 2>/dev/null
-        chmod 755 "${dst_dir}/50-script.sh" 2>/dev/null || true
     fi
     return 0
 }

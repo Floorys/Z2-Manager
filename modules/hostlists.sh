@@ -45,14 +45,14 @@ run_hostlists_menu() {
                 _view_list "${ZAPRET2_IPSET_DIR}/zapret-hosts-user.txt" "Пользовательский"
                 ;;
             5)
-                _add_custom_domain
+                z2m_with_lock _add_custom_domain
                 ;;
             6)
                 local confirm_sync
                 confirm_sync=$(tui_prompt "Перезаписать стандартные списки? Ваши исключения сохранятся [y/N]" "N")
                 case "${confirm_sync}" in
                     y|Y|yes|YES)
-                        if zapret_sync_hostlists 1; then
+                        if z2m_with_lock zapret_sync_hostlists 1; then
                             tui_success "Списки успешно синхронизированы!"
                         else
                             tui_error "Не удалось синхронизировать списки: проверьте /opt/zapret2/ipset."
@@ -126,7 +126,7 @@ _add_custom_domain() {
         tui_pause
         return 0
     fi
-    printf '%s\n' "${domain}" >> "${file}"
+    printf '%s\n' "${domain}" >> "$file" || { tui_error "Не удалось записать список."; return 1; }
     tui_success "Домен «${domain}» добавлен в ${file}!"
     if zapret_is_running; then
         zapret_restart

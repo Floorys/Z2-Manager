@@ -86,6 +86,10 @@ unset _mod
 
 # Task 2: Isolated bootstrap routine (repair config & sync blobs across whole fake/ directory)
 z2m_bootstrap() {
+    z2m_with_lock z2m_bootstrap_locked || exit 1
+}
+
+z2m_bootstrap_locked() {
     # Check all fake blobs from fake/ directory rather than just one single file
     local missing_blob=0 missing_list=0
     if [ -d "${Z2M_DIR}/fake" ] && [ -d "${ZAPRET2_DIR}" ]; then
@@ -99,7 +103,7 @@ z2m_bootstrap() {
             fi
         done
         if [ "${missing_blob}" -eq 1 ]; then
-            zapret_sync_fake_blobs
+            zapret_sync_fake_blobs || return 1
         fi
     fi
 
@@ -111,24 +115,7 @@ z2m_bootstrap() {
                 break
             fi
         done
-        [ "${missing_list}" -eq 1 ] && zapret_sync_hostlists
-    fi
-
-    # Clean up stale locks from previously dead processes or earlier runs in this shell
-    if [ -d "${Z2M_TMP}/operation.lock" ]; then
-        local lock_pid
-        lock_pid=$(cat "${Z2M_TMP}/operation.lock/pid" 2>/dev/null)
-        if [ "${lock_pid}" = "$$" ] || ! z2m_lock_holder_alive "${Z2M_TMP}/operation.lock"; then
-            rm -r "${Z2M_TMP}/operation.lock" 2>/dev/null
-        fi
-    fi
-
-    # A run whose recovery failed keeps its snapshot dir for manual restore.
-    # Dozens of them only fill /tmp; keep the newest one and drop the rest.
-    if [ -d "${Z2M_TMP}" ] && [ ! -d "${Z2M_TMP}/operation.lock" ]; then
-        ls -dt "${Z2M_TMP}"/operation.* 2>/dev/null | tail -n +2 | while IFS= read -r stale_dir; do
-            rm -rf "${stale_dir}" 2>/dev/null
-        done
+        [ "$missing_list" = 0 ] || zapret_sync_hostlists || return 1
     fi
 
     # An interrupted package update can leave /opt/zapret2/config missing; the
@@ -197,6 +184,15 @@ current_strategy_label() {
 }
 
 # 1. Меню управления службой Zapret2
+service_autostart() {
+    local action=disable script="$ZAPRET2_INIT"
+    [ "$1" != 1 ] || action=enable
+    [ -x "$script" ] || script=/etc/init.d/zapret
+    zapret_set_enabled "$1" && "$script" "$action" || return 1
+    if [ "$1" = 0 ] && zapret_is_running; then zapret_stop || return 1; fi
+    return 0
+}
+
 service_menu() {
     while true; do
         tui_banner
@@ -246,7 +242,7 @@ service_menu() {
         case "${sc}" in
             1)
                 tui_info "Запуск службы zapret2..."
-                if zapret_start; then
+                if z2m_with_lock zapret_start; then
                     tui_success "Служба успешно запущена."
                     tui_info "Автозапуск при старте роутера не изменён (пункты 5/6)."
                 else
@@ -257,7 +253,7 @@ service_menu() {
                 ;;
             2)
                 tui_info "Остановка службы zapret2..."
-                if zapret_stop; then
+                if z2m_with_lock zapret_stop; then
                     tui_success "Служба остановлена. Автозапуск не изменён (пункты 5/6)."
                 else
                     tui_error "Не удалось остановить процесс nfqws2!"
@@ -267,7 +263,7 @@ service_menu() {
                 ;;
             3)
                 tui_info "Перезапуск службы zapret2..."
-                if zapret_restart; then
+                if z2m_with_lock zapret_restart; then
                     tui_success "Служба успешно перезапущена."
                 else
                     tui_error "Не удалось перезапустить службу zapret2!"
@@ -283,31 +279,14 @@ service_menu() {
                 echo ""
                 tui_pause
                 ;;
-            5)
-                # run_on_boot must be set before init.d enable: the zapret2
-                # wrapper refuses to enable while the UCI veto is off.
-                zapret_set_enabled 1
-                [ -f /etc/init.d/zapret2 ] && /etc/init.d/zapret2 enable >/dev/null 2>&1
-                [ -f /etc/init.d/zapret ] && /etc/init.d/zapret enable >/dev/null 2>&1
-                if zapret_is_enabled; then
-                    tui_success "Автозапуск включён (run_on_boot=1)."
+            5|6)
+                local on=0
+                [ "$sc" != 5 ] || on=1
+                if z2m_with_lock service_autostart "$on"; then
+                    if [ "$on" = 1 ]; then tui_success "Автозапуск включён."
+                    else tui_success "Автозапуск отключён, служба остановлена."; fi
                 else
-                    tui_warn "Не удалось включить автозапуск: проверьте uci show zapret2."
-                fi
-                tui_pause
-                ;;
-            6)
-                zapret_set_enabled 0
-                [ -f /etc/init.d/zapret2 ] && /etc/init.d/zapret2 disable >/dev/null 2>&1
-                [ -f /etc/init.d/zapret ] && /etc/init.d/zapret disable >/dev/null 2>&1
-                if zapret_is_running; then
-                    tui_info "Останавливаем активную службу zapret2..."
-                    zapret_stop
-                fi
-                if zapret_is_enabled || zapret_is_running; then
-                    tui_warn "Полностью отключить не удалось: проверьте uci show zapret2 и logread."
-                else
-                    tui_success "Автозапуск отключён (run_on_boot=0), служба остановлена."
+                    tui_error "Не удалось изменить автозапуск. Проверьте конфигурацию службы."
                 fi
                 tui_pause
                 ;;
@@ -597,9 +576,11 @@ main_menu() {
                 ;;
             9)
                 tui_info "Синхронизация блобов и списков в /opt/zapret2..."
-                zapret_sync_fake_blobs
-                zapret_sync_hostlists
-                tui_success "Файлы успешно синхронизированы!"
+                if z2m_with_lock zapret_sync_fake_blobs && z2m_with_lock zapret_sync_hostlists; then
+                    tui_success "Файлы успешно синхронизированы!"
+                else
+                    tui_error "Не удалось синхронизировать файлы."
+                fi
                 tui_pause
                 ;;
             10|u|U)
@@ -767,7 +748,7 @@ case "$1" in
         exit $?
         ;;
     --restart|-r)
-        zapret_restart
+        z2m_with_lock zapret_restart
         exit $?
         ;;
     --status|-s)
