@@ -8,6 +8,7 @@
 
 flowseal_ws_mode_label() {
     case "${1:-}" in
+        off) echo "Без WS" ;;
         ws-fake) echo "WS fake + disorder" ;;
         ws-disorder) echo "WS disorder" ;;
         ws-disorder2) echo "WS disorder2" ;;
@@ -46,6 +47,14 @@ flowseal_ws_profile() {
 
 flowseal_ws_globals() {
     flowseal_expand_paths "$(flowseal_ws_globals_raw "${1:-ws-disorder}")"
+}
+
+flowseal_with_ws() {
+    local base="$1" mode="$2" profile globals
+    [ "$mode" != off ] || { printf '%s\n' "$base"; return 0; }
+    profile=$(flowseal_ws_profile "$mode") || return 1
+    globals=$(flowseal_ws_globals "$mode") || return 1
+    flowseal_compose_opt "$base" "$globals" "$profile"
 }
 
 flowseal_opt_uses_ws_keepalive() {
@@ -179,7 +188,8 @@ flowseal_patch_gamefilter_opt() {
             esac
         fi
         case "${token}" in
-            --filter-tcp=*|--filter-udp=*) pending="${token}" ;;
+            # У IP Quic и IP TLS тот же ipset, свои порты они сохраняют.
+            --filter-tcp=12|--filter-udp=12|--filter-tcp=1024-65535|--filter-udp=1024-65535) pending="${token}" ;;
             *) out="${out} ${token}" ;;
         esac
     done
@@ -214,22 +224,13 @@ flowseal_write_gamefilter_mode() {
     return "${rc}"
 }
 
-flowseal_apply_gamefilter_mode_raw() {
-    local mode="$1" cur_opt new_opt current_mode cur_tcp cur_udp orig_tcp orig_udp active_tcp active_udp
+# В подборе режим действует на всех кандидатов до общего подтверждения или отката.
+flowseal_prepare_gamefilter_ports() {
+    local mode="$1" current_mode cur_tcp cur_udp orig_tcp orig_udp active_tcp active_udp
     local original_manual manual_marker restore_ports=0 marker_file
     case "${mode}" in off|tcp|udp|all) ;; *) return 2 ;; esac
-    cur_opt=$(zapret_get_opt)
     current_mode=$(flowseal_gamefilter_mode)
     [ "$mode" != off ] || [ "$current_mode" != off ] || return 0
-    if flowseal_opt_has_gamefilter "$cur_opt"; then
-        new_opt=$(flowseal_patch_gamefilter_opt "$cur_opt" "$mode") || return 1
-    elif [ "$mode" = off ]; then
-        # The base strategy may already have been replaced.
-        new_opt="$cur_opt"
-    else
-        tui_error "Текущая стратегия не содержит профилей GameFilter."
-        return 1
-    fi
     cur_tcp=$(zapret_get_ports_tcp)
     cur_udp=$(zapret_get_ports_udp)
     marker_file="${ZAPRET2_DIR}/.z2m-ports-manual"
@@ -259,9 +260,6 @@ flowseal_apply_gamefilter_mode_raw() {
             restore_ports=1
         fi
         flowseal_write_gamefilter_mode off "" "" "" "" "" || return 1
-        if [ "$cur_opt" != "$new_opt" ]; then
-            zapret_set_opt "$new_opt" "$(flowseal_keepalive_for_opt "$new_opt")" || return 1
-        fi
         if [ "${restore_ports}" -eq 1 ]; then
             zapret_set_ports_raw "${orig_tcp}" "${orig_udp}" || return 1
         fi
@@ -270,7 +268,6 @@ flowseal_apply_gamefilter_mode_raw() {
         else
             rm -f "$marker_file" || return 1
         fi
-        z2m_transaction_commit
         return 0
     fi
 
@@ -281,8 +278,24 @@ flowseal_apply_gamefilter_mode_raw() {
         zapret_set_ports_raw "${active_tcp}" "${active_udp}" || return 1
     fi
     flowseal_write_gamefilter_mode "${mode}" "${orig_tcp}" "${orig_udp}" \
-        "${active_tcp}" "${active_udp}" "${original_manual}" || return 1
-    zapret_set_opt "${new_opt}" "$(flowseal_keepalive_for_opt "${new_opt}")" || return 1
+        "${active_tcp}" "${active_udp}" "${original_manual}"
+}
+
+flowseal_apply_gamefilter_mode_raw() {
+    local mode="$1" cur_opt new_opt
+    cur_opt=$(zapret_get_opt)
+    if flowseal_opt_has_gamefilter "$cur_opt"; then
+        new_opt=$(flowseal_patch_gamefilter_opt "$cur_opt" "$mode") || return 1
+    elif [ "$mode" = off ]; then
+        new_opt="$cur_opt"
+    else
+        tui_error "Текущая стратегия не содержит профилей GameFilter."
+        return 1
+    fi
+    flowseal_prepare_gamefilter_ports "$mode" || return 1
+    if [ "$cur_opt" != "$new_opt" ]; then
+        zapret_set_opt "$new_opt" "$(flowseal_keepalive_for_opt "$new_opt")" || return 1
+    fi
     z2m_transaction_commit
 }
 
@@ -336,19 +349,18 @@ flowseal_remove_ws_profile() {
 
 flowseal_ws_mode_for_opt() {
     local opt="${1:-}"
-    if ! flowseal_opt_uses_ws_keepalive "${opt}"; then
-        echo off
-    elif echo "${opt}" | grep -q -- '--lua-desync=fake:blob=gz'; then
-        echo ws-fake
-    elif echo "${opt}" | grep -q -- 'pos=1,sld+2,midsld+2,endhost-3'; then
-        echo ws-disorder2
-    else
-        echo ws-disorder
-    fi
+    flowseal_opt_uses_ws_keepalive "$opt" || { echo off; return 0; }
+    # В ALT9, ALT13 и ALT14 похожие параметры встречаются и за пределами блока WS.
+    opt=${opt#*--lua-desync=wssize_first_retry}
+    case "${opt%% --new *}" in
+        *'--lua-desync=fake:blob=gz'*) echo ws-fake ;;
+        *'pos=1,sld+2,midsld+2,endhost-3'*) echo ws-disorder2 ;;
+        *) echo ws-disorder ;;
+    esac
 }
 
 flowseal_apply_ws_mode_raw() {
-    local mode="$1" cur_opt base_opt new_opt profile globals
+    local mode="$1" cur_opt base_opt new_opt
     case "${mode}" in off|ws-fake|ws-disorder|ws-disorder2) ;; *) return 2 ;; esac
     cur_opt=$(zapret_get_opt)
     if [ "${mode}" = off ] && ! flowseal_opt_uses_ws_keepalive "${cur_opt}"; then
@@ -366,17 +378,13 @@ flowseal_apply_ws_mode_raw() {
     if flowseal_opt_uses_ws_keepalive "$cur_opt"; then
         base_opt=$(flowseal_remove_ws_profile "$cur_opt") || return 1
     fi
-    if [ "${mode}" = off ]; then
-        new_opt="${base_opt}"
-    else
+    if [ "${mode}" != off ]; then
         flowseal_ws_ready || {
             tui_error "Lua-модули YouTube WS отсутствуют или неполные." 2>/dev/null
             return 1
         }
-        profile=$(flowseal_ws_profile "${mode}") || return 1
-        globals=$(flowseal_ws_globals "${mode}") || return 1
-        new_opt=$(flowseal_compose_opt "${base_opt}" "${globals}" "${profile}") || return 1
     fi
+    new_opt=$(flowseal_with_ws "$base_opt" "$mode") || return 1
     zapret_set_opt "${new_opt}" "$(flowseal_keepalive_for_opt "${new_opt}")" || return 1
     z2m_transaction_commit
 }
@@ -386,27 +394,30 @@ flowseal_apply_ws_mode() {
     z2m_run_guarded flowseal_apply_ws_mode_raw "$1"
 }
 
+flowseal_prompt_gamefilter() {
+    local sel
+    tui_info "Текущий режим GameFilter — $(flowseal_gamefilter_mode). Перехват портов 1024–65535 может повысить нагрузку." >&2
+    printf '  1. TCP\n  2. UDP\n  3. TCP + UDP\n  4. Выключить\n  0. Назад\n\n' >&2
+    sel=$(tui_prompt "Выберите режим GameFilter" "0")
+    case "$sel" in
+        1) echo tcp ;;
+        2) echo udp ;;
+        3) echo all ;;
+        4) echo off ;;
+        *) return 1 ;;
+    esac
+}
+
 flowseal_gamefilter_menu() {
-    local current sel opt
+    local current opt
     opt=$(zapret_get_opt)
     if ! flowseal_opt_has_gamefilter "$opt" && [ "$(flowseal_gamefilter_mode)" = off ]; then
         tui_warn "Сначала выберите Flowseal: в главном меню пункт 3 → F, затем сборку 1–24. После этого откройте G — GameFilter."
         tui_pause
         return 0
     fi
-    current=$(flowseal_gamefilter_mode)
     tui_header "Flowseal GameFilter — экспериментально"
-    tui_warn "Работа зависит от провайдера и игры; полный перехват портов может увеличить нагрузку роутера."
-    tui_info "Текущий режим: ${current}. Профиль перехватывает порты 1024-65535 по полному IP-списку и может увеличить нагрузку."
-    printf '  1. TCP (1024-65535)\n  2. UDP (1024-65535)\n  3. TCP + UDP\n  4. Выключить\n  0. Назад\n\n'
-    sel=$(tui_prompt "Выберите режим GameFilter" "0")
-    case "${sel}" in
-        1) current=tcp ;;
-        2) current=udp ;;
-        3) current=all ;;
-        4) current=off ;;
-        *) return 0 ;;
-    esac
+    current=$(flowseal_prompt_gamefilter) || return 0
     if flowseal_apply_gamefilter_mode "${current}"; then
         tui_success "GameFilter: ${current}."
     else

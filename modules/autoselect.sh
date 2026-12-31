@@ -14,6 +14,12 @@ run_strategy_autoselect() {
     z2m_run_guarded catalog_autoselect "${ALL_PROBE_HOSTS}" "Автоподбор из каталога"
 }
 
+run_flowseal_autoselect() {
+    # Локальная нумерация 1–24 совпадает с меню ручного выбора Flowseal.
+    local CATALOG_COUNT=0
+    z2m_run_guarded catalog_autoselect "$ALL_PROBE_HOSTS" "Подбор только Flowseal" flowseal
+}
+
 run_test_youtube_only() {
     z2m_run_guarded catalog_autoselect "${YOUTUBE_PROBE_HOSTS}" "Подбор для YouTube"
 }
@@ -213,9 +219,7 @@ autoselect_pick_youtube_addon() {
     if [ "${try_ws}" -eq 1 ]; then
         tui_warn "Тестирую YouTube WS с NFQWS2_PORTS_TCP_KEEPALIVE=443; на слабом роутере возможен рост нагрузки."
         for mode in ws-fake ws-disorder ws-disorder2; do
-            profile=$(flowseal_ws_profile "${mode}") || continue
-            globals=$(flowseal_ws_globals "${mode}") || continue
-            opt=$(flowseal_compose_opt "${base_opt}" "${globals}" "${profile}") || continue
+            opt=$(flowseal_with_ws "$base_opt" "$mode") || continue
             if zapret_set_opt "${opt}" 443 >/dev/null 2>&1; then
                 tested=1
                 video=$(probe_youtube_video)
@@ -246,8 +250,73 @@ autoselect_pick_youtube_addon() {
     fi
 }
 
+autoselect_flowseal_finalists() {
+    local hosts="$1" shortlist="$2" results="$3" base_vok="$4" gf="$5"
+    local idx name base mode opt ok total score maximum vok kbps fail row=0 choice line mark
+    local ranked="$results.ranked"
+    while IFS= read -r idx; do
+        name=$(flowseal_get_name "$idx") || return 1
+        base=$(flowseal_get_opt "$idx") || return 1
+        for mode in off ws-fake ws-disorder ws-disorder2; do
+            printf '  #%s %s · %s — ' "$idx" "$name" "$(flowseal_ws_mode_label "$mode")"
+            opt=$(flowseal_with_ws "$base" "$mode") || return 1
+            if ! zapret_set_opt "$opt" "$(flowseal_keepalive_for_opt "$opt")"; then
+                tui_warn "Не удалось применить, пропускаю."
+                printf '%s|%s|-1|0|0|0|0|0\n' "$idx" "$mode" >> "$results" || return 1
+                continue
+            fi
+            read -r ok total score maximum vok kbps <<EOF
+$(catalog_measure "$hosts")
+EOF
+            printf '%s/%s, %s КБ/с\n' "$ok" "$total" "$kbps"
+            printf '%s|%s|%s|%s|%s|%s|%s|%s\n' "$idx" "$mode" "$vok" "$score" "$((total-ok))" "$kbps" "$ok" "$total" >> "$results" || return 1
+        done
+    done < "$shortlist"
+    # Приоритет у рабочего видео, затем у баллов, числа ошибок и скорости.
+    LC_ALL=C sort -t '|' -k3,3nr -k4,4nr -k5,5n -k6,6nr -k1,1n -k2,2 "$results" > "$ranked" || return 1
+    tui_header "Итоги Flowseal · GameFilter $gf"
+    printf '  №   Сборка Flowseal                   YouTube WS          Успехи   Видео\n'
+    while IFS='|' read -r idx mode vok score fail kbps ok total; do
+        name="#$idx $(flowseal_get_name "$idx")"
+        mode=$(tui_pad "$(flowseal_ws_mode_label "$mode")" 18)
+        if [ "$score" -eq 0 ]; then
+            mark="нет ответа"
+            [ "$vok" != -1 ] || mark="сбой запуска"
+            printf '  —   %-32s  %s  %s\n' "$name" "$mode" "$mark"
+            continue
+        fi
+        row=$((row+1))
+        mark=""
+        [ "$vok" = 1 ] || mark=" · видео не прошло"
+        [ "$row" != 1 ] || mark="$mark  ← лучший результат"
+        printf ' %2s.  %-32s  %s  %5s  %5s КБ/с%s\n' "$row" "$name" "$mode" "$ok/$total" "$kbps" "$mark"
+    done < "$ranked"
+    if [ "$row" = 0 ]; then
+        tui_error "Ни один вариант Flowseal не прошёл проверку. Возвращаю исходные настройки."
+        return 1
+    fi
+    printf '  0.  Отмена и возврат исходных настроек\n'
+    while :; do
+        choice=$(tui_prompt "Выберите строку для применения (1–$row) или 0 для отмены" "0")
+        case "$choice" in
+            0) tui_info "Отменено. Возвращаю исходные настройки."; return 0 ;;
+            ''|*[!0-9]*) ;;
+            *) [ "$choice" -ge 1 ] 2>/dev/null && [ "$choice" -le "$row" ] && break ;;
+        esac
+        tui_warn "Укажите номер строки из таблицы."
+    done
+    line=$(sed -n "${choice}p" "$ranked") || return 1
+    idx=${line%%|*}
+    mode=${line#*|}; mode=${mode%%|*}
+    base=$(flowseal_get_opt "$idx") || return 1
+    opt=$(flowseal_with_ws "$base" "$mode") || return 1
+    zapret_set_opt "$opt" "$(flowseal_keepalive_for_opt "$opt")" || return 1
+    tui_info "Выбрано #$idx $(flowseal_get_name "$idx") · GameFilter $gf · $(flowseal_ws_mode_label "$mode")"
+    autoselect_finish "$hosts" "$base_vok"
+}
+
 catalog_autoselect() {
-    local hosts="$1" title="$2"
+    local hosts="$1" title="$2" scope="${3:-all}" gf
     tui_banner
     tui_header "${title}"
     if ! zapret_is_installed; then
@@ -259,6 +328,12 @@ catalog_autoselect() {
         tui_error "Не найдены curl или wget — проверка доступа в интернет невозможна!"
         tui_pause
         return 1
+    fi
+    if [ "$scope" = flowseal ]; then
+        flowseal_ws_ready || { tui_error "Для подбора нужны оба Lua-модуля YouTube WS. Обновите Z2-Manager."; return 1; }
+        tui_info "Проверю $FLOWSEAL_COUNT сборки Flowseal. У четырёх лидеров сравню три режима YouTube WS и вариант без WS."
+        tui_warn "WS включает TCP keepalive на порту 443. Нагрузка может вырасти. Проверка сайтов и видео не измеряет качество связи в игре."
+        gf=$(flowseal_prompt_gamefilter) || return 0
     fi
     zapret_sync_fake_blobs || { tui_error "Не удалось синхронизировать файлы фейков!"; tui_pause; return 1; }
     zapret_sync_hostlists 0 || { tui_error "Не удалось синхронизировать списки хостов!"; tui_pause; return 1; }
@@ -277,8 +352,12 @@ catalog_autoselect() {
     base_vkbps=$(echo "${baseline}" | awk '{print $6 + 0}')
     local total_candidates=$(( CATALOG_COUNT + ${FLOWSEAL_COUNT:-0} ))
     tui_info "Текущая стратегия: доступно ${base_ok}/${base_total} (ошибок: ${base_fail})"
-    [ "${FLOWSEAL_COUNT:-0}" -eq 0 ] ||
+    if [ "$scope" = flowseal ]; then
+        tui_info "Только Flowseal · GameFilter $gf. До выбора результата изменения временные."
+        flowseal_prepare_gamefilter_ports "$gf" || { tui_error "Не удалось настроить порты GameFilter."; return 1; }
+    elif [ "${FLOWSEAL_COUNT:-0}" -gt 0 ]; then
         tui_info "В переборе ${total_candidates} стратегий: каталог (${CATALOG_COUNT}) + Flowseal 2.0 (${FLOWSEAL_COUNT})."
+    fi
     if catalog_has_video "${hosts}"; then
         if [ "${base_vok}" -eq 1 ]; then
             tui_success "Видео YouTube: поток идёт (${base_vkbps} КБ/с)."
@@ -333,6 +412,10 @@ catalog_autoselect() {
     candidate_count=$(wc -l < "${quick_file}" | tr -d ' ')
     [ "${candidate_count}" -le "${shortlist_size}" ] || candidate_count="${shortlist_size}"
     autoselect_write_shortlist "${quick_file}" "${shortlist_file}" "${candidate_count}"
+    if [ "$scope" = flowseal ]; then
+        autoselect_flowseal_finalists "$hosts" "$shortlist_file" "$res_file" "$base_vok" "$gf"
+        return $?
+    fi
     tui_print_result_table_header
 
     local best_idx=0 best_score=-1 best_fail=999 best_ok=0 best_total=0
@@ -450,6 +533,11 @@ catalog_autoselect() {
     zapret_set_opt "${opt}" "$(flowseal_keepalive_for_opt "${opt}")" || return 1
     tui_success "Применена базовая стратегия: $(autoselect_candidate_name "${chosen_idx}")"
     autoselect_pick_youtube_addon "${opt}" "${hosts}" || return 1
+    autoselect_finish "$hosts" "$base_vok"
+}
+
+autoselect_finish() {
+    local hosts="$1" base_vok="$2"
     local final_map_file="${map_dir}/final.log" saved_map_log="${PROBE_MAP_LOG:-}" final_map
     : > "${final_map_file}"
     PROBE_MAP_LOG="${final_map_file}"; export PROBE_MAP_LOG

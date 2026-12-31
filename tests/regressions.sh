@@ -844,6 +844,87 @@ autoselect_includes_flowseal() (
 )
 check "autoselect includes Flowseal 2.0 candidates and can select one" autoselect_includes_flowseal
 
+flowseal_selector_fixture() {
+    fixture
+    Z2M_NONINTERACTIVE=0
+    probe_check_deps() { return 0; }
+    zapret_sync_fake_blobs() { :; }
+    zapret_sync_hostlists() { :; }
+    probe_hosts_map() { echo 'www.youtube.com 1'; }
+    probe_youtube_video() { echo '1 262144 900'; }
+    tui_prompt() {
+        case "$1" in
+            *GameFilter*) echo 2 ;;
+            *) echo "$selection" ;;
+        esac
+    }
+}
+
+flowseal_selector_ranking() (
+    flowseal_selector_fixture
+    local selection=2
+    catalog_get_opt() { echo wrong >> "$CASE_DIR/catalog"; return 1; }
+    flowseal_get_opt() { echo "--filter-tcp=443 --hostlist-domains=test-$1.example"; }
+    zapret_set_opt() {
+        printf '%s\n' "$1" > "$CASE_DIR/active"
+        printf '%s\n' "$2" > "$CASE_DIR/keepalive"
+    }
+    autoselect_fast_measure() {
+        printf '%s\n' "$(cat "$CASE_DIR/active")" >> "$CASE_DIR/quick"
+        case "$(cat "$CASE_DIR/active")" in
+            *test-24.example) echo '4 4 20' ;;
+            *) echo '3 4 15' ;;
+        esac
+    }
+    catalog_measure() {
+        [ -f "$CASE_DIR/active" ] || { echo '4 4 20 20 1 4000'; return; }
+        local opt mode
+        opt=$(cat "$CASE_DIR/active")
+        mode=$(flowseal_ws_mode_for_opt "$opt")
+        printf '%s\n' "$mode" >> "$CASE_DIR/modes"
+        case "$opt/$mode" in
+            *test-24.example/ws-disorder2) echo '4 4 20 20 1 2600' ;;
+            *test-24.example/ws-fake) echo '4 4 20 20 1 2100' ;;
+            */ws-disorder) echo '2 4 10 20 0 9900' ;;
+            *) echo '4 4 20 20 1 900' ;;
+        esac
+    }
+    run_flowseal_autoselect > "$CASE_DIR/report" 2>&1 || { cat "$CASE_DIR/report"; return 1; }
+    [ ! -e "$CASE_DIR/catalog" ] && [ "$(wc -l < "$CASE_DIR/quick")" -eq 24 ] || return 1
+    for mode in off ws-fake ws-disorder ws-disorder2; do
+        [ "$(grep -cx "$mode" "$CASE_DIR/modes")" -eq 4 ] || return 1
+    done
+    grep -q '2600 КБ/с.*лучший' "$CASE_DIR/report" &&
+        grep -q '16\. .*КБ/с' "$CASE_DIR/report" &&
+        grep -q 'test-24.example' "$CASE_DIR/active" &&
+        [ "$(flowseal_ws_mode_for_opt "$(cat "$CASE_DIR/active")")" = ws-fake ] &&
+        [ "$(cat "$CASE_DIR/keepalive")" = 443 ] && [ "$(flowseal_gamefilter_mode)" = udp ] &&
+        [ "$CATALOG_COUNT" -eq 17 ]
+)
+check "Подбор Flowseal проверяет 24 сборки и 16 сочетаний, сохраняет выбранную строку даже при лучшей исходной скорости" flowseal_selector_ranking
+
+flowseal_selector_rollback() (
+    flowseal_selector_fixture
+    local selection="$1"
+    FLOWSEAL_COUNT=1
+    catalog_measure() { echo '4 4 20 20 1 900'; }
+    zapret_write_ports_tcp_keepalive 8443 || return 1
+    cp "$ZAPRET2_CONFIG" "$CASE_DIR/before" || return 1
+    if [ "$selection" = 0 ]; then
+        run_flowseal_autoselect > "$CASE_DIR/report" 2>&1 || return 1
+    else
+        probe_youtube_video() { echo '0 0 0'; }
+        ! run_flowseal_autoselect > "$CASE_DIR/report" 2>&1 || return 1
+    fi
+    grep -q 'лучший результат' "$CASE_DIR/report" &&
+        cmp -s "$CASE_DIR/before" "$ZAPRET2_CONFIG" &&
+        [ ! -f "$ZAPRET2_DIR/.z2m-flowseal-gamefilter" ] &&
+        [ ! -f "$ZAPRET2_DIR/.z2m-ports-manual" ] &&
+        [ ! -f "$ZAPRET2_DIR/.z2m-ws-keepalive" ]
+)
+check "Отмена подбора Flowseal возвращает стратегию, GameFilter, порты и keepalive" flowseal_selector_rollback 0
+check "Сбой видео при итоговой проверке Flowseal отменяет все изменения" flowseal_selector_rollback 2
+
 # ---------------------------------------------------------------------------
 # Flowseal 2.0 domain-profile pack
 # ---------------------------------------------------------------------------
@@ -913,10 +994,14 @@ check "Flowseal option applies through the transaction and rolls back on failure
 flowseal_gamefilter_modes() (
     fixture
     local opt tcp udp all
-    opt=$(flowseal_get_opt 6) || return 1
+    # В general есть оба веб-профиля IP TLS и IP Quic, а в ALT5 отсутствует IP TLS.
+    opt=$(flowseal_get_opt 1) || return 1
     tcp=$(flowseal_patch_gamefilter_opt "${opt}" tcp) || return 1
     udp=$(flowseal_patch_gamefilter_opt "${opt}" udp) || return 1
     all=$(flowseal_patch_gamefilter_opt "${opt}" all) || return 1
+    printf '%s\n' "$all" | grep -Fq -- '--filter-udp=443 --ipset=' || return 1
+    printf '%s\n' "$all" | grep -Fq -- '--filter-tcp=80,443,8443 --ipset=' || return 1
+    [ "$(flowseal_patch_gamefilter_opt "$all" off)" = "$opt" ] || return 1
     printf '%s\n' "${tcp}" | grep -Fq -- '--filter-tcp=1024-65535' || return 1
     printf '%s\n' "${tcp}" | grep -Fq -- '--filter-udp=12 ' || return 1
     printf '%s\n' "${udp}" | grep -Fq -- '--filter-tcp=12 ' || return 1
@@ -989,10 +1074,12 @@ flowseal_ws_apply_remove_rollback() (
     cp "${ROOT}/fake/"*.bin "${ZAPRET2_FAKE_DIR}/" || return 1
     cp "${ROOT}/lists/"*.txt "${ZAPRET2_IPSET_DIR}/" || return 1
     local base opt
-    base=$(flowseal_get_opt 1) || return 1
+    # У ALT9 есть собственный профиль с теми же позициями, что и у WS disorder2.
+    base=$(flowseal_get_opt 10) || return 1
     zapret_set_opt "${base}" "" || return 1
     flowseal_apply_ws_mode ws-disorder || return 1
     opt=$(zapret_get_opt)
+    [ "$(flowseal_ws_mode_for_opt "$opt")" = ws-disorder ] || return 1
     printf '%s\n' "${opt}" | grep -Fq -- '--lua-desync=wssize_first_retry' || return 1
     printf '%s\n' "${opt}" | grep -Fq -- '--filter-tcp=443 --hostlist-domains=googlevideo.com' || return 1
     [ "$(zapret_get_ports_tcp_keepalive)" = 443 ] || return 1

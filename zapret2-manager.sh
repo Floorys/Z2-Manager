@@ -142,6 +142,8 @@ current_strategy_label() {
     esac
 
     if flowseal_opt_has_gamefilter "${base}"; then
+        # WS добавляет этот флаг в конец общих параметров. В ALT5 он уже стоит в начале.
+        base=$(printf '%s\n' "$base" | sed 's/ --ipcache-hostname=1 --filter-/ --filter-/')
         i=1
         while [ "${i}" -le "${FLOWSEAL_COUNT}" ]; do
             candidate=$(flowseal_get_opt "${i}")
@@ -322,6 +324,7 @@ strategy_menu() {
         printf "  4. Тестирование только Discord      %b(подбор стратегии для Gateway и CDN)%b\n" "${DGRAY}" "${NC}"
         printf "  5. Проверить текущую стратегию      %b(быстрый отчет по доступности хостов)%b\n" "${DGRAY}" "${NC}"
         printf "  6. Исправление голоса Discord       %b(звонки, RTC, custom.d #50)%b\n" "${DGRAY}" "${NC}"
+        printf "  7. Подбор только Flowseal           %b(%s сборки, GameFilter и YouTube WS)%b\n" "${DGRAY}" "$FLOWSEAL_COUNT" "${NC}"
         printf "  0. Назад в главное меню\n\n"
 
         local st_choice
@@ -344,6 +347,9 @@ strategy_menu() {
                 ;;
             6)
                 run_discord_fix_menu
+                ;;
+            7)
+                run_flowseal_autoselect || tui_pause
                 ;;
             0)
                 break

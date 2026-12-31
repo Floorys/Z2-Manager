@@ -4,7 +4,7 @@
 # Zapret2-Manager: Global Configuration & Environment Constants
 # ==============================================================================
 
-Z2M_VERSION="1.5.4"
+Z2M_VERSION="1.5.5"
 Z2M_GITHUB_REPO="Floorys/Z2-Manager"
 
 # Upstream Zapret2 Repository (OpenWrt packages by 1andrevich)
