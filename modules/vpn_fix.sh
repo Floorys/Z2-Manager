@@ -10,7 +10,7 @@
 # checks the 148-byte handshake initiation (type 1, reserved 0), so a short zero
 # datagram does not look like WireGuard at all. The "real" preset uses the
 # upstream capture files/fake/wireguard_initiation.bin and the repeats/cutoff
-# from the working community recipe. The "zero" preset keeps the readme example
+# from a community recipe. The "zero" preset keeps the readme example
 # for DPI boxes that only need the flow to be marked early.
 #
 # В common входят UDP-порты Proton VPN и порты из прежних версий менеджера.
@@ -23,6 +23,7 @@
 [ -f "${Z2M_DIR}/core/zapret_service.sh" ] && . "${Z2M_DIR}/core/zapret_service.sh"
 
 VPN_WG_BLOB_ALIAS="z2m_wireguard_init"
+VPN_WG_QUIC_ALIAS="z2m_wireguard_quic"
 VPN_WG_LEGACY_BLOB_ALIAS="wireguard_init"
 VPN_WG_ZERO_BLOB="0x00000000000000000000000000000000"
 VPN_WG_COMMON_PORTS="80,88,443,500,1194,1224,4500,5060,51820"
@@ -31,42 +32,30 @@ VPN_WG_DEFAULT_MODE="${VPN_WG_DEFAULT_MODE:-real}"
 
 # Installed copy first, repository copy for tests and raw updates.
 vpn_wg_blob_path() {
-    local f size tool
+    local f size tool name bytes header len
+    case "${1:-real}" in
+        real) name=wireguard_initiation.bin; bytes=148; header='\0001\0000\0000\0000'; len=4 ;;
+        # У этого образца QUIC Initial заголовок начинается с C3 00 00 00 01.
+        quic) name=flowseal_quic_initial_www_google_com.bin; bytes=1200; header='\0303\0000\0000\0000\0001'; len=5 ;;
+        *) return 2 ;;
+    esac
     for tool in wc cmp; do
         command -v "$tool" >/dev/null 2>&1 || {
             tui_error "Для проверки файла WireGuard нужна команда $tool."
             return 1
         }
     done
-    for f in "${ZAPRET2_FAKE_DIR}/wireguard_initiation.bin" \
-             "${Z2M_DIR}/fake/wireguard_initiation.bin"; do
+    for f in "${ZAPRET2_FAKE_DIR}/$name" "${Z2M_DIR}/fake/$name"; do
         [ -f "$f" ] && [ -r "$f" ] || continue
         size=$(wc -c < "$f") || continue
-        [ "$size" -eq 148 ] || continue
+        [ "$size" -eq "$bytes" ] || continue
         # В OpenWrt по умолчанию нет od. Передаём нулевые байты напрямую в cmp.
-        if printf '\001\000\000\000' | cmp -s -n 4 - "$f"; then
+        if printf '%b' "$header" | cmp -s -n "$len" - "$f"; then
             printf '%s\n' "${f}"
             return 0
         fi
     done
-    tui_error "Нужен wireguard_initiation.bin (148 байт, заголовок 01 00 00 00). Проверьте $ZAPRET2_FAKE_DIR и $Z2M_DIR/fake."
-    return 1
-}
-
-vpn_wg_blob_arg() {
-    local f
-    f=$(vpn_wg_blob_path) || return 1
-    printf '%s' "--blob=${VPN_WG_BLOB_ALIAS}:@${f}"
-}
-
-vpn_wg_has_managed_profile() {
-    case "$1" in
-        *'--filter-l7=wireguard'*'--payload=wireguard_initiation'*'--out-range=-n2'*"--lua-desync=fake:blob=${VPN_WG_BLOB_ALIAS}:repeats=11"*|\
-        *'--filter-l7=wireguard'*'--payload=wireguard_initiation'*'--out-range=-n2'*"--lua-desync=fake:blob=${VPN_WG_LEGACY_BLOB_ALIAS}:repeats=11"*|\
-        *'--filter-l7=wireguard'*'--payload=wireguard_initiation,wireguard_cookie'*'--out-range=-n2'*"--lua-desync=fake:blob=${VPN_WG_ZERO_BLOB}:repeats=2"*)
-            return 0
-            ;;
-    esac
+    tui_error "Нужен исправный $name ($bytes байт). Проверьте $ZAPRET2_FAKE_DIR и $Z2M_DIR/fake."
     return 1
 }
 
@@ -74,16 +63,8 @@ vpn_wg_has_base_strategy() {
     printf '%s\n' "$1" | grep -Eq '(^|[[:space:]])--filter-[^[:space:]]+'
 }
 
-# Which manager preset is currently active: real, zero or off.
 vpn_wg_mode() {
-    local opt
-    opt=$(zapret_get_opt)
-    vpn_wg_has_managed_profile "${opt}" || { printf '%s\n' off; return 0; }
-    case "${opt}" in
-        *"--lua-desync=fake:blob=${VPN_WG_BLOB_ALIAS}:repeats=11"*|\
-        *"--lua-desync=fake:blob=${VPN_WG_LEGACY_BLOB_ALIAS}:repeats=11"*) printf '%s\n' real ;;
-        *) printf '%s\n' zero ;;
-    esac
+    vpn_wg_scan_profiles "${1-$(zapret_get_opt)}" mode
 }
 
 # Is <port> covered by a comma-separated port/range list?
@@ -142,6 +123,10 @@ vpn_wg_profile() {
         real)
             printf '%s' "${filter}--filter-l7=wireguard --payload=wireguard_initiation --out-range=-n2 --lua-desync=fake:blob=${VPN_WG_BLOB_ALIAS}:repeats=11"
             ;;
+        quic)
+            # В zapret cutoff=n2 исключает второй пакет, в zapret2 граница -n1 включительна.
+            printf '%s' "${filter}--filter-l7=wireguard --payload=wireguard_initiation --out-range=-n1 --lua-desync=fake:blob=${VPN_WG_QUIC_ALIAS}:repeats=4"
+            ;;
         zero)
             printf '%s' "${filter}--filter-l7=wireguard --payload=wireguard_initiation,wireguard_cookie --out-range=-n2 --lua-desync=fake:blob=${VPN_WG_ZERO_BLOB}:repeats=2"
             ;;
@@ -154,102 +139,78 @@ vpn_wg_profile() {
 # Insert the handshake matcher before any existing profile so a broader UDP
 # rule cannot win NFQWS2's first-match selection.
 vpn_wg_prepend_profile() {
-    local opt="$1" profile="$2" token globals="" body="" started=0
-    local IFS=' '
-    set -f
-    for token in ${opt}; do
-        if [ "${started}" -eq 0 ]; then
-            case "${token}" in --filter-*) started=1 ;; esac
-        fi
-        if [ "${started}" -eq 0 ]; then
-            globals="${globals}${globals:+ }${token}"
-        else
-            body="${body}${body:+ }${token}"
-        fi
-    done
-    set +f
-    if [ -n "${body}" ]; then
-        printf '%s%s%s --new %s\n' "${globals}" "${globals:+ }" "${profile}" "${body}"
-    else
-        printf '%s%s%s\n' "${globals}" "${globals:+ }" "${profile}"
-    fi
+    local opt="$1" profile="$2" globals
+    # current_strategy_label сравнивает строку целиком, включая двойные пробелы.
+    case "$opt" in
+        --filter-*) printf '%s --new %s\n' "$profile" "$opt" ;;
+        *" --filter-"*)
+            globals=${opt%% --filter-*}
+            printf '%s %s --new %s\n' "$globals" "$profile" "${opt#"$globals "}"
+            ;;
+        *) printf '%s%s%s\n' "$opt" "${opt:+ }" "$profile" ;;
+    esac
 }
 
 # Add a WireGuard profile to an NFQWS2_OPT line (idempotent).
 vpn_wg_add_profile() {
-    local opt="$1" spec="${2:-${VPN_WG_DEFAULT_SPEC}}" mode="${3:-${VPN_WG_DEFAULT_MODE}}" profile blob
+    local opt="$1" spec="${2:-${VPN_WG_DEFAULT_SPEC}}" mode="${3:-${VPN_WG_DEFAULT_MODE}}" profile file alias
     profile=$(vpn_wg_profile "${spec}" "${mode}") || return 2
-    if [ "${mode}" = "real" ]; then
-        blob=$(vpn_wg_blob_arg) || return 1
+    [ "$(vpn_wg_mode "$opt")" = off ] || { printf '%s\n' "$opt"; return 0; }
+    if [ "$mode" != zero ]; then
+        alias="$VPN_WG_BLOB_ALIAS"
+        [ "$mode" != quic ] || alias="$VPN_WG_QUIC_ALIAS"
+        file=$(vpn_wg_blob_path "$mode") || return 1
         case " ${opt} " in
-            *" --blob=${VPN_WG_BLOB_ALIAS}:@"*) ;;
-            *) opt="${blob}${opt:+ ${opt}}" ;;
+            *" --blob=$alias:@$file "*) ;;
+            *" --blob=$alias:"*) tui_error "Имя $alias уже занято в текущей стратегии."; return 1 ;;
+            *) opt="--blob=$alias:@$file${opt:+ ${opt}}" ;;
         esac
     fi
-    vpn_wg_has_managed_profile "${opt}" && { printf '%s\n' "${opt}"; return 0; }
     vpn_wg_prepend_profile "${opt}" "${profile}"
 }
 
-# Drop the blob definition so disabling the preset cannot leave nfqws2 pointing
-# at a file that a later package update may remove.
-vpn_wg_strip_blob() {
-    local opt="$1"
-    if ! printf '%s\n' "${opt}" | grep -Fq -- "--lua-desync=fake:blob=${VPN_WG_BLOB_ALIAS}"; then
-        opt=$(printf '%s\n' "${opt}" | sed "s|--blob=${VPN_WG_BLOB_ALIAS}:@[^ ]*||g")
-    fi
-    if [ "${2:-0}" = 1 ] && ! printf '%s\n' "$opt" | grep -Fq -- "--lua-desync=fake:blob=$VPN_WG_LEGACY_BLOB_ALIAS"; then
-        opt=$(printf '%s\n' "${opt}" | sed "s|--blob=${VPN_WG_LEGACY_BLOB_ALIAS}:@[^ ]*||g")
-    fi
-    printf '%s\n' "${opt}" | tr -s ' ' | sed 's/^ //; s/ $//'
+vpn_wg_remove_profile() {
+    vpn_wg_scan_profiles "$1" remove
 }
 
-# Remove only manager-generated profiles; preserve user-defined WireGuard rules.
-vpn_wg_remove_profile() {
-    local opt="$1" without
-    without=$(Z2M_OPT="${opt}" Z2M_WG_ALIAS="${VPN_WG_BLOB_ALIAS}" \
-        Z2M_WG_LEGACY="${VPN_WG_LEGACY_BLOB_ALIAS}" Z2M_WG_ZERO="${VPN_WG_ZERO_BLOB}" LC_ALL=C awk '
-        function is_manager(p) {
-            return index(p, "--filter-l7=wireguard") &&
-                index(p, "--payload=wireguard_initiation") && index(p, "--out-range=-n2") &&
-                (index(p, "--lua-desync=fake:blob=" ENVIRON["Z2M_WG_ALIAS"] ":repeats=11") ||
-                 index(p, "--lua-desync=fake:blob=" ENVIRON["Z2M_WG_LEGACY"] ":repeats=11") ||
-                 index(p, "--lua-desync=fake:blob=" ENVIRON["Z2M_WG_ZERO"] ":repeats=2"))
+# Меню и удаление должны распознавать одни и те же профили в границах --new.
+vpn_wg_scan_profiles() {
+    Z2M_OPT="$1" Z2M_WG_ALIAS="$VPN_WG_BLOB_ALIAS" Z2M_WG_QUIC="$VPN_WG_QUIC_ALIAS" \
+        Z2M_WG_LEGACY="$VPN_WG_LEGACY_BLOB_ALIAS" Z2M_WG_ZERO="$VPN_WG_ZERO_BLOB" LC_ALL=C awk -v action="$2" '
+        function managed(p, name, range, repeats) {
+            return index(p, " --filter-l7=wireguard ") && index(p, " --payload=wireguard_initiation") &&
+                index(p, " --out-range=-n" range " ") &&
+                index(p, " --lua-desync=fake:blob=" name ":repeats=" repeats " ")
         }
         BEGIN {
-            count = split(ENVIRON["Z2M_OPT"], token, /[ \t]+/)
-            global = current = ""
-            started = profiles = 0
-            for (i = 1; i <= count; i++) {
-                if (token[i] == "") continue
-                if (!started && token[i] !~ /^--filter-/) {
-                    global = global (global == "" ? "" : " ") token[i]
-                    continue
-                }
-                started = 1
-                if (token[i] == "--new") {
-                    if (current != "") profile[++profiles] = current
-                    current = ""
-                } else {
-                    current = current (current == "" ? "" : " ") token[i]
-                }
-            }
-            if (current != "") profile[++profiles] = current
-            out = global
-            kept = 0
+            real = ENVIRON["Z2M_WG_ALIAS"]
+            legacy = ENVIRON["Z2M_WG_LEGACY"]
+            quic = ENVIRON["Z2M_WG_QUIC"]
+            zero = ENVIRON["Z2M_WG_ZERO"]
+            opt = ENVIRON["Z2M_OPT"]
+            start = match(opt, /(^|[ \t])--filter-/)
+            global = start > 1 ? substr(opt, 1, start - 1) : ""
+            body = substr(opt, length(global) + 1)
+            sub(/^[ \t]/, "", body)
+            profiles = split(body, profile, /[ \t]--new[ \t]/)
+            mode = "off"
+            out = ""
             for (i = 1; i <= profiles; i++) {
-                if (is_manager(profile[i])) continue
-                if (kept++) out = out " --new " profile[i]
-                else out = out (out == "" ? "" : " ") profile[i]
+                p = " " profile[i] " "
+                gsub(/\t/, " ", p)
+                if (managed(p, quic, 1, 4)) { mode = "quic"; drop[quic] = 1 }
+                else if (managed(p, real, 2, 11)) { mode = "real"; drop[real] = 1 }
+                else if (managed(p, legacy, 2, 11)) { mode = "real"; drop[legacy] = 1 }
+                else if (managed(p, zero, 2, 2)) mode = "zero"
+                else out = out (out == "" ? "" : " --new ") profile[i]
             }
-            print out
-        }')
-    if [ "$without" = "$opt" ]; then
-        printf '%s\n' "$opt"
-    elif printf '%s\n' "$opt" | grep -Fq -- "--lua-desync=fake:blob=$VPN_WG_LEGACY_BLOB_ALIAS:repeats=11"; then
-        vpn_wg_strip_blob "$without" 1
-    else
-        vpn_wg_strip_blob "$without"
-    fi
+            if (action == "mode") { print mode; exit }
+            if (mode == "off") { print ENVIRON["Z2M_OPT"]; exit }
+            for (name in drop)
+                if (!index(out, ":blob=" name))
+                    gsub("--blob=" name ":@[^ ]+ *", "", global)
+            print global (global != "" && out != "" ? " " : "") out
+        }'
 }
 
 # Remember the UDP list before the preset changes it, so disable can restore it.
@@ -312,7 +273,7 @@ vpn_wg_apply() {
             ;;
     esac
     case "${mode}" in
-        real|zero) ;;
+        real|zero|quic) ;;
         *) tui_error "Неизвестный режим VPN-пресета: ${mode}"; return 2 ;;
     esac
 
@@ -431,6 +392,7 @@ run_vpn_menu() {
     case "$(vpn_wg_mode)" in
         real) tui_success "Сейчас: реальный handshake-фейк (рекомендуется)." ;;
         zero) tui_info "Сейчас: нулевой фейк (пример из readme zapret2)." ;;
+        quic) tui_success "Сейчас: QUIC-фейк перед первым пакетом WireGuard UDP." ;;
         *) tui_info "Сейчас: WireGuard-профиль выключен." ;;
     esac
     echo ""
@@ -439,14 +401,16 @@ run_vpn_menu() {
     printf "  2. Включить: нулевой фейк (пример из readme zapret2)\n"
     printf "  3. Выключить (убрать профиль, блоб и вернуть UDP-порты)\n"
     printf "  4. Показать текущий NFQWS2_OPT\n"
+    printf "  5. Включить: QUIC-фейк перед первым пакетом WireGuard UDP (4 повтора)\n"
     printf "  0. Назад\n\n"
 
     local choice spec mode rc
     choice=$(tui_prompt "Выберите действие" "0")
     case "${choice}" in
-        1|2)
+        1|2|5)
             mode=real
             [ "$choice" != 2 ] || mode=zero
+            [ "$choice" != 5 ] || mode=quic
             spec=$(vpn_wg_prompt_spec) || return 1
             z2m_run_guarded vpn_wg_apply "$spec" "$mode"
             ;;

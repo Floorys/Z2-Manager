@@ -47,7 +47,8 @@ they may still be referenced by a user's own configuration.
 
 Files named `flowseal_*.bin` are the original byte-for-byte blobs from
 [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube)
-2.0.0 (source commit `71c60a9`). They are used only by the Flowseal 2.0 presets.
+2.0.0 (source commit `71c60a9`). The WireGuard menu also uses
+`flowseal_quic_initial_www_google_com.bin` for option 5.
 The prefix keeps them separate from Z2-Manager's own payloads; in particular,
 `tls_clienthello_www_google_com.bin` here is the SNI-adjusted Z2-Manager copy,
 while `flowseal_tls_clienthello_www_google_com.bin` is Flowseal's unmodified file.

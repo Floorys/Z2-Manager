@@ -74,7 +74,7 @@ z2m
    ███╔╝  ██╔══██║██╔═══╝ ██╔══██╗██╔══╝     ██║   ██╔═══╝     ██║╚██╔╝██║
   ███████╗██║  ██║██║     ██║  ██║███████╗   ██║   ███████╗    ██║ ╚═╝ ██║
   ╚══════╝╚═╝  ╚═╝╚═╝     ╚═╝  ╚═╝╚══════╝   ╚═╝   ╚══════╝    ╚═╝     ╚═╝
-  Zapret2 Manager v1.5.3 | Asterlike & 1andrevich Architecture
+  Zapret2 Manager v1.5.4 | Asterlike & 1andrevich Architecture
   ───────────────────────────────────────────────────────────────────
 
   Устройство : OpenWrt Router (24.10.4, mips_24kc)
@@ -187,11 +187,10 @@ BlockCheck2 — штатный тест из пакета zapret2 (`/opt/zapret2
 > **Статус: экспериментально.** Функция проверяется в соло-тестах и не
 > валидировалась на большом парке провайдеров/роутеров.
 
-Это **не VPN и не замена VPN**. Это попытка обмануть DPI, который узнаёт WireGuard по первому пакету handshake. Менеджер добавляет к текущей стратегии отдельный профиль и умеет два варианта.
+Менеджер добавляет к текущей стратегии профиль для начала соединения WireGuard UDP. На выбор есть три варианта ложного пакета. В самом VPN-клиенте протокол остаётся прежним.
 
 **1. Реальный handshake-фейк (рекомендуется).** Использует 148-байтный
-`wireguard_initiation.bin` из upstream zapret2, `repeats=11` и отсечение после
-первых двух пакетов — это форма рабочего рецепта из обсуждений по zapret:
+`wireguard_initiation.bin` из upstream zapret2 и 11 повторов. Проверяет первые два исходящих пакета. Вариант основан на [обсуждении WireGuard в zapret](https://github.com/kartavkun/zapret-discord-youtube/discussions/8).
 
 ```
 --blob=z2m_wireguard_init:@/opt/zapret2/files/fake/wireguard_initiation.bin
@@ -207,6 +206,14 @@ BlockCheck2 — штатный тест из пакета zapret2 (`/opt/zapret2
 ```
 --filter-l7=wireguard --payload=wireguard_initiation,wireguard_cookie
 --out-range=-n2 --lua-desync=fake:blob=0x00000000000000000000000000000000:repeats=2
+```
+
+**5. QUIC-фейк для WireGuard UDP.** Если первый исходящий пакет потока распознан как WireGuard Initiation, zapret2 отправляет перед ним четыре копии QUIC Initial из комплекта Flowseal. Остальные пакеты туннеля этот профиль пропускает без изменений. Вариант адаптирован из [профиля Dronatar](https://github.com/Flowseal/zapret-discord-youtube/discussions/3279). Работа с Proton VPN пока не подтверждена.
+
+```
+--blob=z2m_wireguard_quic:@/opt/zapret2/files/fake/flowseal_quic_initial_www_google_com.bin
+--filter-l7=wireguard --payload=wireguard_initiation
+--out-range=-n1 --lua-desync=fake:blob=z2m_wireguard_quic:repeats=4
 ```
 
 **Порт можно не знать.** При включении меню спрашивает одно из трёх:
@@ -233,9 +240,11 @@ BlockCheck2 — штатный тест из пакета zapret2 (`/opt/zapret2
 - OpenVPN поверх TCP 443 обычно уже покрыт обычной TLS-стратегией (catch-all профиль), отдельный пресет ему не нужен;
 - для OpenVPN/UDP и IKEv2 в zapret2 нет payload-сигнатур, поэтому таргетировать их нечем.
 
-**Проверка с Proton VPN.** Выберите в приложении WireGuard UDP. Сравните подключение к одному серверу до включения профиля и после выбора `z2m --vpn` → `1` → `common`. После каждого изменения переподключайтесь и проверяйте передачу данных и скорость. Пункт `3` снимает профиль. Если в меню 5 включён блок QUIC, правило отклоняет весь UDP 443 из LAN в WAN, включая WireGuard на этом порту.
+**Проверка с Proton VPN.** Выберите в приложении WireGuard UDP. На одном сервере сравните три режима в `z2m --vpn` — без профиля (`3`), с обычным фейком (`1` → `common`) и с QUIC-фейком (`5` → `common`). После каждого изменения переподключайтесь и проверяйте, открываются ли сайты и какая скорость через минуту. Если знаете UDP-порт сервера, укажите его вместо `common`. Для отключения выберите `3`.
 
-При ошибке файла проверьте `wireguard_initiation.bin` в `/opt/zapret2/files/fake` и `/opt/zapret2-manager/fake`. Менеджер берёт первую подходящую копию длиной 148 байт с заголовком `01 00 00 00`. Для проверки достаточно штатных `wc` и `cmp` OpenWrt.
+**Важно.** Блокировка QUIC в пункте `5` **главного меню** запрещает весь UDP 443 из LAN в WAN, включая WireGuard на этом порту. Пункт `5` **в меню VPN** оставляет это правило без изменений.
+
+При ошибке файла проверьте `/opt/zapret2/files/fake` и `/opt/zapret2-manager/fake`. Менеджер берёт первую подходящую копию. Для пункта `1` нужен `wireguard_initiation.bin` (148 байт, заголовок `01 00 00 00`), для пункта `5` — `flowseal_quic_initial_www_google_com.bin` (1200 байт, заголовок `C3 00 00 00 01`).
 
 ---
 

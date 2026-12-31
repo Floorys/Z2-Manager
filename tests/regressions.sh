@@ -1079,6 +1079,44 @@ vpn_menu_common() (
 )
 check "Меню WireGuard сообщает об отсутствии файла до перезапуска и применяет common для Proton VPN без od" vpn_menu_common
 
+vpn_quic_menu_cycle() (
+    fixture
+    local base opt selection=5
+    # Двойной пробел встречается в каталоге и важен для определения названия.
+    base='--blob=quic_google:@/tmp/user.bin --filter-udp=443 --filter-l7=quic  --payload=quic_initial --lua-desync=fake:blob=quic_google:repeats=4'
+    zapret_write_opt_to_config "$base" || return 1
+    tui_prompt() { if [ "$2" = 0 ]; then echo "$selection"; else echo "$2"; fi; }
+    run_vpn_menu >/dev/null 2>&1 && [ "$(vpn_wg_mode)" = quic ] || return 1
+    opt=$(zapret_get_opt)
+    echo "$opt" | grep -Fq -- "--blob=z2m_wireguard_quic:@$Z2M_DIR/fake/flowseal_quic_initial_www_google_com.bin " || return 1
+    echo "$opt" | grep -Fq -- "--filter-udp=$VPN_WG_COMMON_PORTS --filter-l7=wireguard --payload=wireguard_initiation --out-range=-n1 --lua-desync=fake:blob=z2m_wireguard_quic:repeats=4 --new --filter-udp=443 " || return 1
+    run_vpn_menu >/dev/null 2>&1 && [ "$(zapret_get_opt)" = "$opt" ] || return 1
+    selection=1
+    run_vpn_menu >/dev/null 2>&1 && [ "$(vpn_wg_mode)" = real ] || return 1
+    case "$(zapret_get_opt)" in *z2m_wireguard_quic*) return 1 ;; esac
+    selection=5
+    run_vpn_menu >/dev/null 2>&1 && [ "$(zapret_get_opt)" = "$opt" ] || return 1
+    selection=3
+    run_vpn_menu >/dev/null 2>&1 && [ "$(vpn_wg_mode)" = off ] &&
+        [ "$(zapret_get_opt)" = "$base" ] && [ "$(zapret_get_ports_udp)" = 443 ]
+)
+check "Пункт 5 включает QUIC-фейк для WireGuard, переключается без дублей и сохраняет исходную стратегию и порты" vpn_quic_menu_cycle
+
+vpn_quic_invalid_blob() (
+    fixture
+    local file=flowseal_quic_initial_www_google_com.bin
+    mkdir -p "$ZAPRET2_FAKE_DIR"
+    cp "$Z2M_DIR/fake/$file" "$ZAPRET2_FAKE_DIR/$file" || return 1
+    [ "$(vpn_wg_blob_path quic)" = "$ZAPRET2_FAKE_DIR/$file" ] || return 1
+    printf '\000' | dd of="$ZAPRET2_FAKE_DIR/$file" conv=notrunc 2>/dev/null || return 1
+    [ "$(vpn_wg_blob_path quic)" = "$Z2M_DIR/fake/$file" ] || return 1
+    zapret_write_opt_to_config '--filter-tcp=443' || return 1
+    Z2M_DIR="$CASE_DIR/missing"
+    ! vpn_wg_apply common quic >/dev/null 2>&1 && [ "$(cat "$CASE_DIR/restarts")" = 0 ] &&
+        [ "$(zapret_get_ports_udp)" = 443 ] && [ "$(zapret_get_opt)" = '--filter-tcp=443' ]
+)
+check "WireGuard проверяет заголовок QUIC и при отсутствии исправной копии сохраняет настройки" vpn_quic_invalid_blob
+
 vpn_apply_requires_base_strategy() (
     fixture
     local udp_before
