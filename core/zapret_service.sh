@@ -585,6 +585,7 @@ z2m_run_guarded() {
 
 z2m_guard_worker() {
     local runtime="$Z2M_TMP" saved_traps worker rc signal_rc=0 backup work
+    zapret_repair_config || return 1
     work=$(mktemp -d "$runtime/operation.XXXXXX") || return 1
     trap > "$work/traps"
     saved_traps=$(cat "$work/traps")
@@ -636,7 +637,7 @@ z2m_guard_finish() {
     trap '' INT TERM HUP
     if [ "$Z2M_DIRTY" = 1 ] && [ "$Z2M_TRANSACTION_COMMITTED" != 1 ]; then
         if ! zapret_restore_config "${backup}"; then
-            : > "${Z2M_TMP}/recovery-failed"
+            : > "${Z2M_TMP}/recovery-failed" || exit 1
             rc=1
         fi
     fi

@@ -69,7 +69,7 @@ rollback_failed_apply() (
     ! zapret_set_opt candidate || return 1
     cmp -s "${ZAPRET2_CONFIG}" "${CASE_DIR}/original" &&
         [ "$(cat "${CASE_DIR}/status")" = "${1:-running}" ] &&
-        [ ! -d "${Z2M_TMP}/operation.lock" ]
+        [ ! -e "${Z2M_TMP}/operation.lock" ]
 )
 check "failed apply restores options, ports and running state" rollback_failed_apply running
 check "failed apply restores originally stopped state" rollback_failed_apply stopped
@@ -221,7 +221,7 @@ cancel_workflow() (
     case "${SIGNAL_NAME}" in INT) [ "${rc}" -eq 130 ] ;; HUP) [ "${rc}" -eq 129 ] ;; *) [ "${rc}" -eq 143 ] ;; esac || return 1
     cmp -s "${ZAPRET2_CONFIG}" "${CASE_DIR}/original" &&
         [ "$(cat "${CASE_DIR}/status")" = running ] &&
-        [ ! -d "${Z2M_TMP}/operation.lock" ]
+        [ ! -e "${Z2M_TMP}/operation.lock" ]
 )
 for mode in run_strategy_autoselect run_test_youtube_only run_test_discord_only; do
     check "${mode}: signal during first apply rolls back and fails CLI" cancel_workflow "${mode}" 1
@@ -1591,7 +1591,9 @@ flat_config_safe_edits() (
     grep -qx 'USER_KEY=42' "$ZAPRET2_CONFIG" || return 1
     printf 'NFQWS2_OPT="unfinished\nUSER_KEY=42\n' > "$ZAPRET2_CONFIG"
     cp "$ZAPRET2_CONFIG" "$CASE_DIR/bad"
-    ! zapret_repair_config 2>/dev/null && ! zapret_write_opt_to_config new &&
+    zapret_stop() { : > "$CASE_DIR/stopped"; }
+    ! zapret_set_opt new 2>/dev/null && [ ! -e "$CASE_DIR/stopped" ] &&
+        ! zapret_write_opt_to_config new &&
         cmp -s "$CASE_DIR/bad" "$ZAPRET2_CONFIG" &&
         cmp -s "$CASE_DIR/bad" "$ZAPRET2_CONFIG".broken.*
 )
@@ -1761,6 +1763,10 @@ check "mismatched release data and unexpected signing keys fail closed" verify_r
 
 update_failure_rolls_back() (
     fixture
+    local failure="$1"
+    zapret_sync_fake_blobs() { return 0; }
+    zapret_sync_hostlists() { return 0; }
+    [ "$failure" != restart ] || FAIL_RESTART=1
     zapret_get_installed_version() { echo 1.0; }
     zapret_detect_system_arch() { SYSTEM_PKG_MGR=opkg SYSTEM_PKG_EXT=ipk SYSTEM_ARCH=test ARCH_CANDIDATES=test; }
     updater_download() { printf package > "$2"; }
@@ -1773,13 +1779,16 @@ update_failure_rolls_back() (
         [ "$1" = install ] || return 0
         echo changed > "$ZAPRET2_CONFIG"
         : > "$CASE_DIR/attempted"
-        return 1
+        [ "$failure" != install ]
     }
     ! zapret_run_update 2.0 0 1 >/dev/null 2>&1 &&
         [ -f "$CASE_DIR/attempted" ] && cmp -s "$CASE_DIR/original" "$ZAPRET2_CONFIG" &&
-        [ "$(cat "$CASE_DIR/status")" = running ]
+        [ "$(cat "$CASE_DIR/status")" = running ] || return 1
+    [ "$failure" = install ] || [ "$(cat "$CASE_DIR/restarts")" = 1 ]
 )
-check "failed package installation restores settings and service" update_failure_rolls_back
+for failure in install restart version; do
+    check "failed update ($failure) restores settings and service" update_failure_rolls_back "$failure"
+done
 
 update_rc_numeric() (
     vercmp 1.0.6-rc10 1.0.6-rc2
