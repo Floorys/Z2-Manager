@@ -1050,11 +1050,34 @@ check "VPN preset removal preserves user WireGuard rules and global blobs" vpn_u
 
 vpn_blob_path_rejects_invalid_copy() (
     fixture
+    od() { return 127; }
     mkdir -p "${ZAPRET2_FAKE_DIR}"
-    dd if=/dev/zero of="${ZAPRET2_FAKE_DIR}/wireguard_initiation.bin" bs=148 count=1 2>/dev/null || return 1
-    [ "$(vpn_wg_blob_path)" = "${Z2M_DIR}/fake/wireguard_initiation.bin" ]
+    local installed="$ZAPRET2_FAKE_DIR/wireguard_initiation.bin" bundled="$Z2M_DIR/fake/wireguard_initiation.bin"
+    cp "$bundled" "$installed" && [ "$(vpn_wg_blob_path)" = "$installed" ] || return 1
+    printf '\001\000\000\001' | dd of="$installed" conv=notrunc 2>/dev/null || return 1
+    [ "$(vpn_wg_blob_path)" = "$bundled" ] || return 1
+    dd if="$bundled" of="$installed" bs=147 count=1 2>/dev/null || return 1
+    [ "$(vpn_wg_blob_path)" = "$bundled" ]
 )
-check "VPN preset skips an invalid installed blob and uses the validated bundled one" vpn_blob_path_rejects_invalid_copy
+check "WireGuard проверяет обе копии без od и отклоняет файл с неверным заголовком или длиной" vpn_blob_path_rejects_invalid_copy
+
+vpn_menu_common() (
+    fixture
+    od() { return 127; }
+    quic_is_blocked() { return 0; }
+    tui_warn() { echo "$1"; }
+    tui_prompt() { if [ "$2" = 0 ]; then echo 1; else echo "$2"; fi; }
+    zapret_write_opt_to_config '--filter-tcp=443' || return 1
+    local bundled_dir="$Z2M_DIR"
+    Z2M_DIR="$CASE_DIR/missing"
+    ! run_vpn_menu >/dev/null 2>&1 && [ "$(cat "$CASE_DIR/restarts")" = 0 ] &&
+        [ "$(zapret_get_ports_udp)" = 443 ] || return 1
+    Z2M_DIR="$bundled_dir"
+    run_vpn_menu > "$CASE_DIR/menu" 2>&1 && grep -q 'UDP 443' "$CASE_DIR/menu" &&
+        [ "$(vpn_wg_mode)" = real ] &&
+        [ "$(zapret_get_ports_udp)" = '443,80,88,500,1194,1224,4500,5060,51820' ]
+)
+check "Меню WireGuard сообщает об отсутствии файла до перезапуска и применяет common для Proton VPN без od" vpn_menu_common
 
 vpn_apply_requires_base_strategy() (
     fixture
@@ -1086,7 +1109,9 @@ vpn_port_specs() (
     profile=$(vpn_wg_profile common real) || return 1
     echo "${profile}" | grep -q -- "--filter-udp=${VPN_WG_COMMON_PORTS}" || return 1
     merged=$(vpn_wg_ports_for_spec common "443") || return 1
-    [ "${merged}" = "443,80,1194,5060,51820" ] || return 1
+    [ "${merged}" = "443,80,88,500,1194,1224,4500,5060,51820" ] || return 1
+    merged=$(vpn_wg_ports_for_spec common "80-500,1194,1224,4500,5060,50000-65535") || return 1
+    [ "$merged" = "80-500,1194,1224,4500,5060,50000-65535" ] || return 1
     merged=$(vpn_wg_ports_for_spec auto "443") || return 1
     [ "${merged}" = "1-65535" ]
 )

@@ -13,9 +13,8 @@
 # from the working community recipe. The "zero" preset keeps the readme example
 # for DPI boxes that only need the flow to be marked early.
 #
-# The UDP port is often unknown: ProtonVPN uses 51820 in stock configs but the
-# app can pick another port. "common" covers frequent VPN ports, "auto" queues
-# all UDP and lets --filter-l7=wireguard pick the handshakes (CPU-heavy).
+# В common входят UDP-порты Proton VPN и порты из прежних версий менеджера.
+# В режиме auto через nfqws2 проходит весь UDP-трафик, что повышает нагрузку на процессор.
 # ==============================================================================
 
 [ -z "${Z2M_DIR:-}" ] && Z2M_DIR="$(cd "$(dirname "$0")/.." >/dev/null 2>&1 && pwd)"
@@ -26,24 +25,31 @@
 VPN_WG_BLOB_ALIAS="z2m_wireguard_init"
 VPN_WG_LEGACY_BLOB_ALIAS="wireguard_init"
 VPN_WG_ZERO_BLOB="0x00000000000000000000000000000000"
-VPN_WG_COMMON_PORTS="80,443,1194,5060,51820"
+VPN_WG_COMMON_PORTS="80,88,443,500,1194,1224,4500,5060,51820"
 VPN_WG_DEFAULT_SPEC="${VPN_WG_DEFAULT_SPEC:-common}"
 VPN_WG_DEFAULT_MODE="${VPN_WG_DEFAULT_MODE:-real}"
 
 # Installed copy first, repository copy for tests and raw updates.
 vpn_wg_blob_path() {
-    local f size header
+    local f size tool
+    for tool in wc cmp; do
+        command -v "$tool" >/dev/null 2>&1 || {
+            tui_error "Для проверки файла WireGuard нужна команда $tool."
+            return 1
+        }
+    done
     for f in "${ZAPRET2_FAKE_DIR}/wireguard_initiation.bin" \
              "${Z2M_DIR}/fake/wireguard_initiation.bin"; do
-        [ -f "${f}" ] || continue
-        size=$(wc -c < "${f}" 2>/dev/null | tr -d '[:space:]')
-        [ "${size}" = 148 ] || continue
-        header=$(od -An -N4 -tu1 "${f}" 2>/dev/null | awk '{$1=$1; print}')
-        if [ "${header}" = '1 0 0 0' ]; then
+        [ -f "$f" ] && [ -r "$f" ] || continue
+        size=$(wc -c < "$f") || continue
+        [ "$size" -eq 148 ] || continue
+        # В OpenWrt по умолчанию нет od. Передаём нулевые байты напрямую в cmp.
+        if printf '\001\000\000\000' | cmp -s -n 4 - "$f"; then
             printf '%s\n' "${f}"
             return 0
         fi
     done
+    tui_error "Нужен wireguard_initiation.bin (148 байт, заголовок 01 00 00 00). Проверьте $ZAPRET2_FAKE_DIR и $Z2M_DIR/fake."
     return 1
 }
 
@@ -108,7 +114,7 @@ vpn_wg_ports_for_spec() {
             printf '%s\n' "1-65535"
             ;;
         common)
-            for p in 80 443 1194 5060 51820; do
+            for p in $(printf '%s' "$VPN_WG_COMMON_PORTS" | tr ',' ' '); do
                 vpn_port_covered "${p}" "${udp}" || udp="${udp:+${udp},}${p}"
             done
             printf '%s\n' "${udp}"
@@ -310,16 +316,12 @@ vpn_wg_apply() {
         *) tui_error "Неизвестный режим VPN-пресета: ${mode}"; return 2 ;;
     esac
 
-    if [ "${mode}" = "real" ] && ! vpn_wg_blob_path >/dev/null; then
-        tui_error "Рабочий WireGuard-блоб не найден или повреждён (нужен 148-байтный initiation). Выберите нулевой режим отдельно или восстановите файл."
-        return 1
-    fi
-
     opt=$(vpn_wg_remove_profile "$(zapret_get_opt)")
     if ! vpn_wg_has_base_strategy "${opt}"; then
         tui_error "Сначала примените базовую стратегию Zapret2, затем добавьте к ней WireGuard."
         return 1
     fi
+    new_opt=$(vpn_wg_add_profile "$opt" "$spec" "$mode") || return 1
     cur_udp=$(zapret_get_ports_udp)
     orig_udp="${cur_udp}"
     marker="${ZAPRET2_DIR}/.z2m-ports-manual"
@@ -358,10 +360,6 @@ vpn_wg_apply() {
         fi
     fi
 
-    new_opt=$(vpn_wg_add_profile "${opt}" "${spec}" "${mode}") || {
-        tui_error "Не удалось собрать профиль."
-        return 1
-    }
     tui_info "Применяю WireGuard-профиль (${mode}, порт: ${spec})..."
     zapret_set_opt "${new_opt}" || return 1
     z2m_transaction_commit
@@ -394,7 +392,7 @@ vpn_wg_prompt_spec() {
     # stdout is captured by $(vpn_wg_prompt_spec); only the chosen spec may go
     # there. Hints must go to stderr or they become part of the value.
     tui_info "Порт можно не знать:" >&2
-    printf "  common — частые порты Proton/VPN: %s (по умолчанию)\n" "${VPN_WG_COMMON_PORTS}" >&2
+    printf "  common — частые UDP-порты, включая Proton VPN (%s)\n" "$VPN_WG_COMMON_PORTS" >&2
     printf "  auto   — все UDP, WireGuard ловится по сигнатуре (тяжелее для CPU)\n" >&2
     printf "  число  — конкретный порт\n" >&2
     spec=$(tui_prompt "Порт WireGuard/UDP (common/auto/число)" "common")
@@ -422,13 +420,12 @@ run_vpn_menu() {
     tui_banner
     tui_header "VPN: обход блокировки WireGuard (экспериментально)"
 
-    tui_info "Что это: перед настоящим handshake отправляется фейковый, чтобы DPI"
-    tui_info "не опознал туннель по сигнатуре WireGuard."
-    tui_info "Настройки VPN/сервера не меняются, сам VPN не поднимается."
-    echo ""
-    tui_warn "Не поможет, если провайдер блокирует IP сервера или весь протокол."
-    tui_info "ProtonVPN обычно 51820/udp; точный порт можно не указывать."
-    tui_info "Proton Stealth (TCP/TLS 443) — это не WireGuard UDP, пресет не поможет."
+    tui_info "Профиль добавляет ложные пакеты в начале соединения WireGuard UDP."
+    tui_info "В Proton VPN выберите WireGuard UDP и переподключитесь после применения."
+    tui_info "Если порт сервера известен, укажите его. Иначе начните с common."
+    if command -v quic_is_blocked >/dev/null 2>&1 && quic_is_blocked; then
+        tui_warn "Блок QUIC в меню 5 запрещает UDP 443 из LAN, включая WireGuard на этом порту."
+    fi
     echo ""
 
     case "$(vpn_wg_mode)" in
@@ -444,33 +441,27 @@ run_vpn_menu() {
     printf "  4. Показать текущий NFQWS2_OPT\n"
     printf "  0. Назад\n\n"
 
-    local choice
+    local choice spec mode rc
     choice=$(tui_prompt "Выберите действие" "0")
     case "${choice}" in
-        1)
-            local spec
+        1|2)
+            mode=real
+            [ "$choice" != 2 ] || mode=zero
             spec=$(vpn_wg_prompt_spec) || return 1
-            z2m_run_guarded vpn_wg_apply "${spec}" real
-            tui_pause
-            ;;
-        2)
-            local spec
-            spec=$(vpn_wg_prompt_spec) || return 1
-            z2m_run_guarded vpn_wg_apply "${spec}" zero
-            tui_pause
+            z2m_run_guarded vpn_wg_apply "$spec" "$mode"
             ;;
         3)
             z2m_run_guarded vpn_wg_disable
-            tui_pause
             ;;
         4)
             echo ""
             zapret_get_opt
-            echo ""
-            tui_pause
             ;;
         *)
             return 0
             ;;
     esac
+    rc=$?
+    tui_pause
+    return "$rc"
 }
