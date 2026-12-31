@@ -78,6 +78,7 @@ blockcheck_worker() {
     script=$(blockcheck_path) || return 1
 
     tui_info "Останавливаю службу zapret2 (иначе тест недостоверен)..."
+    Z2M_DIRTY=1
     if ! blockcheck_stop_service; then
         tui_error "Не удалось остановить zapret2 — тест отменён."
         return 1

@@ -1475,7 +1475,9 @@ manifest_covers_repo() (
         done || return 1
     fi
     while IFS= read -r f; do
-        [ -z "${f}" ] || [ -f "${ROOT}/${f}" ] || return 1
+        [ -n "$f" ] || continue
+        [ -f "$ROOT/$f" ] || return 1
+        [ -z "${tracked:-}" ] || printf '%s\n' "$tracked" | grep -Fxq "$f" || return 1
     done < "${ROOT}/MANIFEST"
 )
 check "MANIFEST covers the repository for the raw update fallback" manifest_covers_repo
@@ -1559,3 +1561,51 @@ shell_syntax() {
     [ ! -s "${TMP_ROOT}/syntax-log" ]
 }
 check "all shell files pass sh -n" shell_syntax
+
+abrupt_worker_preserves_snapshot() (
+    fixture
+    abrupt() { echo temporary > "$ZAPRET2_CONFIG"; exec sh -c 'exit 1'; }
+    ! z2m_run_guarded abrupt >/dev/null 2>&1 || return 1
+    cmp -s "$CASE_DIR/original" "$Z2M_TMP"/operation.*/snapshot.*/config &&
+        [ ! -e "$Z2M_TMP/operation.lock" ]
+)
+check "unexpected worker death keeps the original snapshot" abrupt_worker_preserves_snapshot
+
+noop_keeps_service() (
+    fixture
+    zapret_stop() { : > "$CASE_DIR/stopped"; }
+    z2m_run_guarded true && ! z2m_run_guarded false && [ ! -e "$CASE_DIR/stopped" ]
+)
+check "early exits without changes never interrupt the service" noop_keeps_service
+
+flat_config_safe_edits() (
+    fixture
+    printf 'export NFQWS2_OPT="first\nsecond"\nUSER_KEY=42\n' > "$ZAPRET2_CONFIG"
+    [ "$(zapret_get_opt)" = "first second" ] || return 1
+    zapret_write_opt_to_config new && [ "$(zapret_get_opt)" = new ] || return 1
+    grep -qx 'USER_KEY=42' "$ZAPRET2_CONFIG" || return 1
+    printf 'NFQWS2_OPT="unfinished\nUSER_KEY=42\n' > "$ZAPRET2_CONFIG"
+    cp "$ZAPRET2_CONFIG" "$CASE_DIR/bad"
+    ! zapret_repair_config 2>/dev/null && ! zapret_write_opt_to_config new &&
+        cmp -s "$CASE_DIR/bad" "$ZAPRET2_CONFIG" &&
+        cmp -s "$CASE_DIR/bad" "$ZAPRET2_CONFIG".broken.*
+)
+check "multiline exported options round trip and malformed files are preserved" flat_config_safe_edits
+
+single_uci_commit() (
+    fixture
+    : > "$UCI_CONFIG"
+    uci() {
+        case "$1" in
+            -q) grep -F "$3=" "$UCI_CONFIG" | tail -1 | cut -d= -f2- ;;
+            set) echo "$2" >> "$UCI_CONFIG" ;;
+            commit) echo "$2" >> "$CASE_DIR/commits" ;;
+            *) return 1 ;;
+        esac
+    }
+    eval "$REAL_ZAPRET_RESTART"
+    zapret_set_opt_raw candidate 8443 &&
+        [ "$(cat "$CASE_DIR/commits")" = zapret2 ] &&
+        [ "$(zapret_get_opt)" = candidate ]
+)
+check "one apply batches UCI changes into one commit" single_uci_commit
