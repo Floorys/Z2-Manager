@@ -725,6 +725,23 @@ zapret_write_ports_tcp_keepalive() {
     return "${rc}"
 }
 
+# Only restore values we changed. An intervening manual edit wins.
+zapret_ws_keepalive() {
+    local desired="$1" file="$ZAPRET2_DIR/.z2m-ws-keepalive" cur previous
+    cur=$(zapret_get_ports_tcp_keepalive)
+    if [ -n "$desired" ]; then
+        [ "$cur" != "$desired" ] || return 0
+        printf '%s\n' "$cur" > "$file" || return 1
+        zapret_write_ports_tcp_keepalive "$desired"
+    elif [ -f "$file" ]; then
+        read -r previous < "$file" || return 1
+        if [ "$cur" = 443 ] && [ "$cur" != "$previous" ]; then
+            zapret_write_ports_tcp_keepalive "$previous" || return 1
+        fi
+        rm -f "$file"
+    fi
+}
+
 zapret_set_ports() {
     zapret_validate_ports "${1:-${DEFAULT_PORTS_TCP}}" || return 2
     zapret_validate_ports "${2:-${DEFAULT_PORTS_UDP}}" || return 2
@@ -744,6 +761,8 @@ zapret_set_ports() {
 
 zapret_apply_ports() {
     zapret_set_ports "$@" || return $?
+    # Distinguish an explicit edit from a temporary port expansion by a preset.
+    echo manual > "$ZAPRET2_DIR/.z2m-ports-manual" || return 1
     z2m_transaction_commit
 }
 
@@ -884,9 +903,13 @@ zapret_set_opt_raw() {
     # WS (wssize_first_retry) needs full TCP interception for port 443. The
     # optional second argument lets the caller set/clear it atomically with the
     # option; callers that do not pass it keep the existing value untouched.
-    if [ "${keepalive_tcp}" != "__unset__" ] &&
-       [ "${keepalive_tcp}" != "$(zapret_get_ports_tcp_keepalive)" ]; then
-        zapret_write_ports_tcp_keepalive "${keepalive_tcp}" || rc=1
+    if [ "$keepalive_tcp" != "__unset__" ]; then
+        zapret_ws_keepalive "$keepalive_tcp" || return 1
+    elif [ -f "$ZAPRET2_DIR/.z2m-ws-keepalive" ]; then
+        case "$new_opt" in
+            *--lua-desync=wssize_first_retry*) ;;
+            *) zapret_ws_keepalive "" || return 1 ;;
+        esac
     fi
 
     if command -v uci >/dev/null 2>&1 && [ -f "${UCI_CONFIG}" ]; then

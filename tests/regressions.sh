@@ -1337,8 +1337,9 @@ test_current_strategy_renders_ok() (
 check "run_test_current_strategy correctly displays OK status for accessible hosts" test_current_strategy_renders_ok
 
 test_quic_block_toggle() (
+    . "$ROOT/modules/ports.sh"
     fixture
-    . "${ROOT}/modules/ports.sh"
+    quic_reload() { [ "${reload_failure:-0}" = 0 ]; }
     local uci_state="${CASE_DIR}/uci_state"
     : > "${uci_state}"
     uci() {
@@ -1365,29 +1366,33 @@ test_quic_block_toggle() (
                 awk -v k="${key}" 'index($0, k) != 1' "${uci_state}" > "${uci_state}.tmp" 2>/dev/null || :
                 mv "${uci_state}.tmp" "${uci_state}"
                 ;;
+            export) cat "$uci_state" ;;
+            import) cat > "$uci_state" ;;
             commit) return 0 ;;
             *) return 0 ;;
         esac
     }
 
+    echo 'firewall.block_quic=rule' > "$uci_state"
     # Initially not blocked
     quic_is_blocked && return 1
 
     # Enable block
     quic_block_enable || return 1
     quic_is_blocked || return 1
-    grep -q "firewall.block_quic.target=REJECT" "${uci_state}" || return 1
+    grep -q "firewall.z2m_block_quic.target=REJECT" "${uci_state}" || return 1
 
     # Disable block
     quic_block_disable || return 1
     quic_is_blocked && return 1
-    grep -q "firewall.block_quic" "${uci_state}" && return 1
+    grep -qx "firewall.block_quic=rule" "$uci_state" || return 1
 
-    # Unnamed rule at index 0 must not stop scanning later rules
+    # Never adopt foreign rules, even if they have the old display name.
     printf 'firewall.@rule[0]=rule\nfirewall.@rule[1]=rule\nfirewall.@rule[1].name=Block-QUIC\nfirewall.@rule[1].target=REJECT\n' > "${uci_state}"
-    quic_is_blocked || return 1
-    quic_block_disable || return 1
-    ! quic_is_blocked
+    cp "$uci_state" "$CASE_DIR/before"
+    quic_block_disable && cmp -s "$CASE_DIR/before" "$uci_state" || return 1
+    reload_failure=1
+    ! quic_block_enable && cmp -s "$CASE_DIR/before" "$uci_state"
 )
 check "quic_block_enable and disable correctly manage firewall rule via UCI" test_quic_block_toggle
 
@@ -1609,3 +1614,67 @@ single_uci_commit() (
         [ "$(zapret_get_opt)" = candidate ]
 )
 check "one apply batches UCI changes into one commit" single_uci_commit
+
+ws_preserves_user_settings() (
+    fixture
+    zapret_write_opt_to_config '--filter-tcp=80' || return 1
+    zapret_write_ports_tcp_keepalive 8443 || return 1
+    flowseal_apply_ws_mode off && [ "$(zapret_get_ports_tcp_keepalive)" = 8443 ] &&
+        [ "$(cat "$CASE_DIR/restarts")" = 0 ] || return 1
+    flowseal_apply_ws_mode ws-disorder && flowseal_apply_ws_mode off &&
+        [ "$(zapret_get_ports_tcp_keepalive)" = 8443 ] || return 1
+    flowseal_apply_ws_mode ws-disorder && zapret_write_ports_tcp_keepalive 9000 &&
+        flowseal_apply_ws_mode off && [ "$(zapret_get_ports_tcp_keepalive)" = 9000 ]
+)
+check "WS preserves previous and manually edited keepalive values" ws_preserves_user_settings
+
+gamefilter_off_after_replace() (
+    fixture
+    DEFAULT_PORTS_TCP=80,443 DEFAULT_PORTS_UDP=443
+    zapret_set_opt "$(flowseal_get_opt 6)" "" && flowseal_apply_gamefilter_mode tcp &&
+        zapret_set_opt '--filter-tcp=80' "" && flowseal_apply_gamefilter_mode off &&
+        [ "$(flowseal_gamefilter_mode)" = off ] && [ "$(zapret_get_ports_tcp)" = 80,443 ] &&
+        [ "$(zapret_get_opt)" = '--filter-tcp=80' ]
+)
+check "GameFilter releases old ports after the profile was replaced" gamefilter_off_after_replace
+
+vpn_scope_and_tcp_edits() (
+    fixture
+    zapret_write_opt_to_config '--filter-tcp=443' || return 1
+    z2m_run_guarded vpn_wg_apply auto zero && z2m_run_guarded vpn_wg_apply 51820 zero &&
+        [ "$(zapret_get_ports_udp)" = '443,51820' ] || return 1
+    zapret_set_ports 80,443,9000 443,51820 && z2m_run_guarded vpn_wg_disable &&
+        zapret_set_opt '--filter-tcp=443' &&
+        [ "$(zapret_get_ports_udp)" = 443 ] && [ "$(zapret_get_ports_tcp)" = 80,443,9000 ] &&
+        [ -f "$ZAPRET2_DIR/.z2m-ports-manual" ]
+)
+check "narrowing VPN scope releases old ports and respects manual TCP edits" vpn_scope_and_tcp_edits
+
+doh_ignores_foreign_rules() (
+    fixture
+    local original='--filter-tcp=443 --filter-l7=tls --hostlist-domains=example.org --new --filter-tcp=80'
+    zapret_write_opt_to_config "$original" && doh_fix_remove &&
+        [ "$(zapret_get_opt)" = "$original" ] || return 1
+    doh_fix_apply auto && doh_fix_remove && [ "$(zapret_get_opt)" = "$original" ]
+)
+check "DoH removal leaves unrelated domain rules alone" doh_ignores_foreign_rules
+
+dns_failed_restart() (
+    fixture
+    local config="$CASE_DIR/dhcp"
+    echo saved > "$config"
+    uci() {
+        [ "$1" != -q ] || shift
+        case "$1" in
+            get|export) cat "$config" ;;
+            delete) : > "$config" ;;
+            add_list) echo "$2" >> "$config" ;;
+            import) cat > "$config" ;;
+            commit|set) return 0 ;;
+            *) return 1 ;;
+        esac
+    }
+    dns_service() { [ "$(cat "$config")" = saved ]; }
+    ! dns_change plain 192.0.2.1 192.0.2.2 && [ "$(cat "$config")" = saved ]
+)
+check "DNS restart failure restores the old upstream list" dns_failed_restart

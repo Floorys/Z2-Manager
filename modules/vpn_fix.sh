@@ -191,7 +191,7 @@ vpn_wg_strip_blob() {
     if ! printf '%s\n' "${opt}" | grep -Fq -- "--lua-desync=fake:blob=${VPN_WG_BLOB_ALIAS}"; then
         opt=$(printf '%s\n' "${opt}" | sed "s|--blob=${VPN_WG_BLOB_ALIAS}:@[^ ]*||g")
     fi
-    if ! printf '%s\n' "${opt}" | grep -Fq -- "--lua-desync=fake:blob=${VPN_WG_LEGACY_BLOB_ALIAS}"; then
+    if [ "${2:-0}" = 1 ] && ! printf '%s\n' "$opt" | grep -Fq -- "--lua-desync=fake:blob=$VPN_WG_LEGACY_BLOB_ALIAS"; then
         opt=$(printf '%s\n' "${opt}" | sed "s|--blob=${VPN_WG_LEGACY_BLOB_ALIAS}:@[^ ]*||g")
     fi
     printf '%s\n' "${opt}" | tr -s ' ' | sed 's/^ //; s/ $//'
@@ -237,7 +237,13 @@ vpn_wg_remove_profile() {
             }
             print out
         }')
-    vpn_wg_strip_blob "${without}"
+    if [ "$without" = "$opt" ]; then
+        printf '%s\n' "$opt"
+    elif printf '%s\n' "$opt" | grep -Fq -- "--lua-desync=fake:blob=$VPN_WG_LEGACY_BLOB_ALIAS:repeats=11"; then
+        vpn_wg_strip_blob "$without" 1
+    else
+        vpn_wg_strip_blob "$without"
+    fi
 }
 
 # Remember the UDP list before the preset changes it, so disable can restore it.
@@ -271,6 +277,7 @@ vpn_wg_ports_restore() {
     case "${manual}" in 0|1) ;; *) manual=1 ;; esac
     marker="${ZAPRET2_DIR}/.z2m-ports-manual"
     cur=$(zapret_get_ports_udp)
+    [ ! -s "$marker" ] || manual=1
     if [ -n "${orig}" ] && [ "${cur}" = "${applied}" ]; then
         zapret_set_ports "$(zapret_get_ports_tcp)" "${orig}" || return 1
         tui_info "Вернул UDP-порты: ${orig}"
@@ -281,7 +288,7 @@ vpn_wg_ports_restore() {
         tui_info "UDP-порты менялись вручную — оставляю ${cur}."
         : > "${marker}" || return 1
     fi
-    rm -f "${f}" 2>/dev/null
+    rm -f "$f" || return 1
     return 0
 }
 
@@ -333,7 +340,8 @@ vpn_wg_apply() {
             orig_manual=1
         fi
     fi
-    new_udp=$(vpn_wg_ports_for_spec "${spec}" "${cur_udp}") || {
+    [ ! -s "$marker" ] || orig_manual=1
+    new_udp=$(vpn_wg_ports_for_spec "$spec" "$orig_udp") || {
         tui_error "Не удалось собрать список UDP-портов."
         return 2
     }

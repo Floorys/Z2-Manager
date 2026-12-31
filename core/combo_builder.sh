@@ -25,7 +25,7 @@ doh_fix_state_file() {
 doh_fix_get_mode() {
     local f mode=""
     f=$(doh_fix_state_file)
-    [ -f "${f}" ] && mode=$(tr -d '\r\n ' < "${f}" 2>/dev/null)
+    [ -f "${f}" ] && mode=$(head -n1 "$f" | tr -d '\r\n ')
     case "${mode}" in
         auto|all) echo "${mode}" ;;
         *) echo "off" ;;
@@ -107,7 +107,8 @@ doh_fix_build_profile() {
 combo_patch_doh_opt() {
     local cur_opt="$1"
     local doh_profile="$2"
-    Z2M_CUR_OPT="${cur_opt}" Z2M_DOH_PROFILE="${doh_profile}" LC_ALL=C awk '
+    local previous="${3:-}"
+    Z2M_CUR_OPT="$cur_opt" Z2M_DOH_PROFILE="$doh_profile" Z2M_OLD_DOH="$previous" LC_ALL=C awk '
         BEGIN {
             opt = ENVIRON["Z2M_CUR_OPT"]
             doh = ENVIRON["Z2M_DOH_PROFILE"]
@@ -145,7 +146,7 @@ combo_patch_doh_opt() {
                 }
                 gsub(/^[ \t]+|[ \t]+$/, "", seg)
                 if (seg == "") continue
-                if (seg ~ /^--filter-tcp=443 --filter-l7=tls --hostlist-domains=/) continue
+                if (seg == ENVIRON["Z2M_OLD_DOH"] && !removed++) continue
                 segs[++n] = seg
             }
 

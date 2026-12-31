@@ -6,17 +6,6 @@
 [ -f "${Z2M_DIR}/core/config.sh" ] && . "${Z2M_DIR}/core/config.sh"
 [ -f "${Z2M_DIR}/strategies/flowseal.sh" ] && . "${Z2M_DIR}/strategies/flowseal.sh"
 
-flowseal_ws_modes() {
-    printf '%s\n' 'ws-fake ws-disorder ws-disorder2'
-}
-
-flowseal_ws_valid_mode() {
-    case "${1:-}" in
-        ws-fake|ws-disorder|ws-disorder2) return 0 ;;
-    esac
-    return 1
-}
-
 flowseal_ws_mode_label() {
     case "${1:-}" in
         ws-fake) echo "WS fake + disorder" ;;
@@ -230,13 +219,17 @@ flowseal_apply_gamefilter_mode_raw() {
     local original_manual manual_marker restore_ports=0 marker_file
     case "${mode}" in off|tcp|udp|all) ;; *) return 2 ;; esac
     cur_opt=$(zapret_get_opt)
-    flowseal_opt_has_gamefilter "${cur_opt}" || {
-        tui_error "Текущая стратегия не содержит IP-профили Flowseal GameFilter. Сначала примените сборку Flowseal 2.0." 2>/dev/null
-        return 1
-    }
-    new_opt=$(flowseal_patch_gamefilter_opt "${cur_opt}" "${mode}") || return 1
     current_mode=$(flowseal_gamefilter_mode)
-    [ "${mode}" != off ] || [ "${current_mode}" != off ] || return 0
+    [ "$mode" != off ] || [ "$current_mode" != off ] || return 0
+    if flowseal_opt_has_gamefilter "$cur_opt"; then
+        new_opt=$(flowseal_patch_gamefilter_opt "$cur_opt" "$mode") || return 1
+    elif [ "$mode" = off ]; then
+        # The base strategy may already have been replaced.
+        new_opt="$cur_opt"
+    else
+        tui_error "Текущая стратегия не содержит профилей GameFilter."
+        return 1
+    fi
     cur_tcp=$(zapret_get_ports_tcp)
     cur_udp=$(zapret_get_ports_udp)
     marker_file="${ZAPRET2_DIR}/.z2m-ports-manual"
@@ -246,11 +239,13 @@ flowseal_apply_gamefilter_mode_raw() {
         active_tcp=$(flowseal_gamefilter_state_field 4)
         active_udp=$(flowseal_gamefilter_state_field 5)
         original_manual=$(flowseal_gamefilter_state_field 6)
-        if [ -z "${orig_tcp}" ] || [ -z "${orig_udp}" ] ||
-           [ "${cur_tcp}" != "${active_tcp}" ] || [ "${cur_udp}" != "${active_udp}" ]; then
-            orig_tcp="${cur_tcp}"; orig_udp="${cur_udp}"
-            original_manual=0
-            [ ! -f "${marker_file}" ] || original_manual=1
+        if [ "$cur_tcp" != "$active_tcp" ] || [ -z "$orig_tcp" ]; then
+            orig_tcp="$cur_tcp"
+            original_manual=1
+        fi
+        if [ "$cur_udp" != "$active_udp" ] || [ -z "$orig_udp" ]; then
+            orig_udp="$cur_udp"
+            original_manual=1
         fi
     else
         orig_tcp="${cur_tcp}"; orig_udp="${cur_udp}"
@@ -258,18 +253,22 @@ flowseal_apply_gamefilter_mode_raw() {
         [ ! -f "${marker_file}" ] || original_manual=1
     fi
 
+    Z2M_DIRTY=1
     if [ "${mode}" = off ]; then
-        if [ "${cur_tcp}" = "${active_tcp}" ] && [ "${cur_udp}" = "${active_udp}" ] &&
-           [ -n "${orig_tcp}" ] && [ -n "${orig_udp}" ]; then
+        if [ "$cur_tcp" != "$orig_tcp" ] || [ "$cur_udp" != "$orig_udp" ]; then
             restore_ports=1
         fi
         flowseal_write_gamefilter_mode off "" "" "" "" "" || return 1
-        zapret_set_opt "${new_opt}" "$(flowseal_keepalive_for_opt "${new_opt}")" || return 1
+        if [ "$cur_opt" != "$new_opt" ]; then
+            zapret_set_opt "$new_opt" "$(flowseal_keepalive_for_opt "$new_opt")" || return 1
+        fi
         if [ "${restore_ports}" -eq 1 ]; then
             zapret_set_ports_raw "${orig_tcp}" "${orig_udp}" || return 1
-            if [ "${original_manual}" = 1 ]; then : > "${marker_file}" || return 1
-            else rm -f "${marker_file}" || return 1
-            fi
+        fi
+        if [ "$original_manual" = 1 ]; then
+            : > "$marker_file" || return 1
+        else
+            rm -f "$marker_file" || return 1
         fi
         z2m_transaction_commit
         return 0
@@ -353,16 +352,20 @@ flowseal_apply_ws_mode_raw() {
     case "${mode}" in off|ws-fake|ws-disorder|ws-disorder2) ;; *) return 2 ;; esac
     cur_opt=$(zapret_get_opt)
     if [ "${mode}" = off ] && ! flowseal_opt_uses_ws_keepalive "${cur_opt}"; then
-        [ -n "$(zapret_get_ports_tcp_keepalive)" ] || return 0
+        [ -f "$ZAPRET2_DIR/.z2m-ws-keepalive" ] || return 0
+        Z2M_DIRTY=1
         if [ -n "${cur_opt}" ]; then
             zapret_set_opt "${cur_opt}" "" || return 1
         else
-            zapret_write_ports_tcp_keepalive "" && zapret_restart || return 1
+            zapret_ws_keepalive "" && zapret_restart || return 1
         fi
         z2m_transaction_commit
         return 0
     fi
-    base_opt=$(flowseal_remove_ws_profile "${cur_opt}") || return 1
+    base_opt="$cur_opt"
+    if flowseal_opt_uses_ws_keepalive "$cur_opt"; then
+        base_opt=$(flowseal_remove_ws_profile "$cur_opt") || return 1
+    fi
     if [ "${mode}" = off ]; then
         new_opt="${base_opt}"
     else
@@ -386,7 +389,7 @@ flowseal_apply_ws_mode() {
 flowseal_gamefilter_menu() {
     local current sel opt
     opt=$(zapret_get_opt)
-    if ! flowseal_opt_has_gamefilter "${opt}"; then
+    if ! flowseal_opt_has_gamefilter "$opt" && [ "$(flowseal_gamefilter_mode)" = off ]; then
         tui_warn "Сначала выберите Flowseal: в главном меню пункт 3 → F, затем сборку 1–24. После этого откройте G — GameFilter."
         tui_pause
         return 0
