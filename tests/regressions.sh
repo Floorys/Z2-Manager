@@ -479,6 +479,25 @@ probe_sequential_fallback() (
 )
 check "sequential probe fallback keeps the same output format" probe_sequential_fallback
 
+probe_domain_progress() (
+    fixture
+    Z2M_SHOW_PROBE_DOMAINS=1
+    probe_job_limit() { echo "$job_limit"; }
+    probe_http_reach() {
+        grep -Fxq "    [Тест] $1" "$CASE_DIR/progress" || return 1
+        [ "$1" = a.example.org ]
+    }
+    local job_limit
+    for job_limit in 1 2; do
+        probe_hosts_map 'a.example.org b.example.org' > "$CASE_DIR/map" 2> "$CASE_DIR/progress" || return 1
+        [ "$(cat "$CASE_DIR/map")" = "$(printf 'a.example.org 1\nb.example.org 0')" ] || return 1
+        grep -Fxq '    [OK] a.example.org' "$CASE_DIR/progress" &&
+            grep -Fxq '    [Тест] b.example.org' "$CASE_DIR/progress" &&
+            grep -Fxq '    [Сбой] b.example.org' "$CASE_DIR/progress" || return 1
+    done
+)
+check "Домены видны до запроса и после него, формат счётчиков сохранён" probe_domain_progress
+
 probe_parallel_is_concurrent() (
     Z2M_TMP="${TMP_ROOT}/runtime"
     PROBE_SLEEP=1 FAKE_HTTP_CODE=200 FAKE_BODY=clean
@@ -520,7 +539,14 @@ video_probe_requires_stream() (
     CASE_HTTP=403 CASE_BYTES=0 CASE_SPEED=0
     [ "$(probe_youtube_video)" = "0 0 0" ] || return 1
     CASE_HTTP=206 CASE_BYTES=262144 CASE_SPEED=0
-    [ "$(probe_youtube_video)" = "0 262144 0" ]
+    [ "$(probe_youtube_video)" = "0 262144 0" ] || return 1
+    Z2M_SHOW_PROBE_DOMAINS=1
+    CASE_SPEED=204800
+    rm -f "${Z2M_TMP}/yt_url_${Z2M_VIDEO_ID}"
+    [ "$(probe_youtube_video 2> "${TMP_ROOT}/video-progress")" = "1 262144 200" ] &&
+        grep -Fxq '    [Тест] www.youtube.com (поиск видео)' "${TMP_ROOT}/video-progress" &&
+        grep -Fxq '    [OK] rr1---sn-x.googlevideo.com (видео)' "${TMP_ROOT}/video-progress" &&
+        ! grep -Eq 'videoplayback|abc=' "${TMP_ROOT}/video-progress"
 )
 check "video probe needs a complete, fast stream rather than a reachable page" video_probe_requires_stream
 

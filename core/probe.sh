@@ -206,6 +206,28 @@ probe_job_limit() {
     echo "$limit"
 }
 
+probe_domain_status() {
+    [ "${Z2M_SHOW_PROBE_DOMAINS:-0}" = 1 ] || return 0
+    printf '    [%s] %s\n' "$2" "$1" >&2
+}
+
+probe_measure_host() {
+    local host="$1" timeout="$2" mode="$3" passed=0 label="$1"
+    [ "$mode" != tls12 ] || label="$host (TLS 1.2)"
+    probe_domain_status "$label" Тест
+    if [ "$mode" = tls12 ]; then
+        probe_tls12 "$host" 443 "$timeout" && passed=1
+    else
+        probe_http_reach "$host" "$timeout" && passed=1
+    fi
+    if [ "$passed" = 1 ]; then
+        probe_domain_status "$label" OK
+    else
+        probe_domain_status "$label" Сбой
+    fi
+    [ "$passed" = 1 ]
+}
+
 probe_hosts_map() {
     local hosts="$1"
     local timeout="${2:-${Z2M_PROBE_TIMEOUT:-2}}"
@@ -223,11 +245,7 @@ probe_hosts_map() {
             i=$(( i + 1 ))
             (
                 ok=0
-                if [ "${mode}" = "tls12" ]; then
-                    probe_tls12 "${h}" 443 "${timeout}" && ok=1
-                else
-                    probe_http_reach "${h}" "${timeout}" && ok=1
-                fi
+                probe_measure_host "$h" "$timeout" "$mode" && ok=1
                 printf '%s' "${ok}" > "${dir}/${i}"
             ) &
             pids="${pids} $!"
@@ -255,11 +273,7 @@ probe_hosts_map() {
     else
         for h in ${hosts}; do
             passed=0
-            if [ "${mode}" = "tls12" ]; then
-                probe_tls12 "${h}" 443 "${timeout}" && passed=1
-            else
-                probe_http_reach "${h}" "${timeout}" && passed=1
-            fi
+            probe_measure_host "$h" "$timeout" "$mode" && passed=1
             echo "${h} ${passed}"
             [ -z "${PROBE_MAP_LOG:-}" ] || printf '%s %s\n' "${h}" "${passed}" >> "${PROBE_MAP_LOG}"
         done
@@ -288,7 +302,7 @@ probe_host_list() {
 # Prints: "<0|1> <bytes> <KB/s>"; 1 only when size and speed thresholds pass.
 # ==============================================================================
 probe_youtube_video() {
-    local id="${1:-${Z2M_VIDEO_ID}}" url="" stats cache=""
+    local id="${1:-${Z2M_VIDEO_ID}}" url="" stats cache="" video_host
     command -v curl >/dev/null 2>&1 || { echo "0 0 0"; return 1; }
 
     # Optional bind interface, kept as real arguments (never a split string).
@@ -309,6 +323,7 @@ probe_youtube_video() {
         *)
             # The signed stream URL sits in the player response as JSON:
             # escaped slashes and & as \u0026, all on one long line.
+            probe_domain_status 'www.youtube.com (поиск видео)' Тест
             url=$(curl -sS -L -m 6 -A "${BROWSER_UA}" "$@" \
                 "https://www.youtube.com/watch?v=${id}&bpctr=9999999999&has_verified=1" 2>/dev/null \
                 | tr -d '\r' \
@@ -316,32 +331,54 @@ probe_youtube_video() {
                 | sed -n 's|.*"\(https://[^"]*googlevideo\.com/videoplayback[^"]*\)".*|\1|p' \
                 | head -n 1)
             case "${url}" in
-                https://*) [ -n "${cache}" ] && printf '%s\n' "${url}" > "${cache}" 2>/dev/null ;;
-                *) echo "0 0 0"; return 1 ;;
+                https://*)
+                    probe_domain_status 'www.youtube.com (поиск видео)' OK
+                    [ -z "$cache" ] || printf '%s\n' "$url" > "$cache" 2>/dev/null
+                    ;;
+                *)
+                    probe_domain_status 'www.youtube.com (поиск видео)' Сбой
+                    echo "0 0 0"
+                    return 1
+                    ;;
             esac
             ;;
     esac
 
+    # Показываем только домен, чтобы подписанный URL не попал в журнал.
+    video_host=${url#https://}
+    video_host=${video_host%%/*}
+    case "$video_host" in
+        *[!A-Za-z0-9.-]*) video_host=googlevideo.com ;;
+        *.googlevideo.com|googlevideo.com) ;;
+        *) video_host=googlevideo.com ;;
+    esac
+    probe_domain_status "$video_host (видео)" Тест
     # Partial GET only: the probe must not download more than the gate needs.
     stats=$(curl -sS -L -m "${Z2M_VIDEO_TIMEOUT}" -A "${BROWSER_UA}" "$@" \
         --range "0-$(( Z2M_VIDEO_BYTES - 1 ))" --max-filesize "$Z2M_VIDEO_BYTES" -o /dev/null \
         -w '%{http_code} %{size_download} %{speed_download}' \
-        "$url" 2>/dev/null) || { echo "0 0 0"; return 1; }
-    local code bytes kbps
+        "$url" 2>/dev/null) || {
+        probe_domain_status "$video_host (видео)" Сбой
+        echo "0 0 0"
+        return 1
+    }
+    local code bytes kbps passed=0
     code=$(printf '%s\n' "${stats}" | awk '{print int($1) + 0}')
     bytes=$(printf '%s\n' "${stats}" | awk '{print int($2) + 0}')
     kbps=$(printf '%s\n' "${stats}" | awk '{print int($3 / 1024) + 0}')
 
     case "${code}" in
-        200|206) ;;
-        *) echo "0 ${bytes} ${kbps}"; return 1 ;;
+        200|206)
+            [ "$bytes" -ge "$Z2M_VIDEO_BYTES" ] && [ "$kbps" -ge "$Z2M_VIDEO_MIN_KBPS" ] && passed=1
+            ;;
     esac
-    if [ "${bytes}" -lt "${Z2M_VIDEO_BYTES}" ] || [ "${kbps}" -lt "${Z2M_VIDEO_MIN_KBPS}" ]; then
-        echo "0 ${bytes} ${kbps}"
-        return 1
+    if [ "$passed" = 1 ]; then
+        probe_domain_status "$video_host (видео)" OK
+    else
+        probe_domain_status "$video_host (видео)" Сбой
     fi
-    echo "1 ${bytes} ${kbps}"
-    return 0
+    echo "$passed $bytes $kbps"
+    [ "$passed" = 1 ]
 }
 
 # Probe two host lists concurrently; prints two "weighted" result lines

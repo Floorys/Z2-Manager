@@ -22,6 +22,7 @@ run_strategy_generator() {
 }
 
 strategy_generator_worker() {
+    local Z2M_SHOW_PROBE_DOMAINS=1
     tui_banner
     tui_header "Генератор персональной стратегии (Asterlike Two-Pass Generator)"
 
@@ -144,14 +145,14 @@ strategy_generator_worker() {
             gw_safe="${GREEN}Да${NC}"
         fi
 
-        printf "\r\033[K%-4s %s %b[..] Тест... [%s/%s, %ss]%b" \
+        printf "\n%-4s %s %b[..] Тест [%s/%s, %ss]%b\n" \
             "${i}" "$(tui_pad "${c_name}" 32)" "${YELLOW}" "${i}" "${CANDIDATES_COUNT}" "$(( $(date +%s) - t_start ))" "${NC}"
 
         # Apply candidate as standalone test rule
         local test_opt
         test_opt=$(combo_build_single_test_args "${c_tls}")
         if ! zapret_set_opt "${test_opt}"; then
-            printf "\r\033[K%-4s %s %b%s%b %b%s%b %b%s%b %b\n" \
+            printf "%-4s %s %b%s%b %b%s%b %b%s%b %b\n" \
                 "${i}" "$(tui_pad "${c_name}" 32)" \
                 "${RED}" "$(tui_pad "Сбой" 12)" "${NC}" \
                 "${RED}" "$(tui_pad "Сбой" 12)" "${NC}" \
@@ -164,7 +165,7 @@ strategy_generator_worker() {
 
         # If daemon crashed or failed to start, score 0 and move on immediately
         if ! zapret_is_running; then
-            printf "\r\033[K%-4s %s %b%s%b %b%s%b %b%s%b %b\n" \
+            printf "%-4s %s %b%s%b %b%s%b %b%s%b %b\n" \
                 "${i}" "$(tui_pad "${c_name}" 32)" \
                 "${RED}" "$(tui_pad "Сбой" 12)" "${NC}" \
                 "${RED}" "$(tui_pad "Сбой" 12)" "${NC}" \
@@ -222,7 +223,7 @@ strategy_generator_worker() {
         [ "${y_score}" -gt 0 ] && y_col="${YELLOW}"
         [ "${y_max}" -gt 0 ] && [ "${y_score}" -eq "${y_max}" ] && y_col="${GREEN}"
 
-        printf "\r\033[K%-4s %s %b%-12s%b %b%-12s%b %b%-8s%b %b\n" \
+        printf "%-4s %s %b%-12s%b %b%-12s%b %b%-8s%b %b\n" \
             "${i}" "$(tui_pad "${c_name}" 32)" \
             "${d_col}" "${d_score}/${d_max}" "${NC}" \
             "${y_col}" "${y_score}/${y_max}" "${NC}" \

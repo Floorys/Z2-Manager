@@ -74,7 +74,7 @@ z2m
    ███╔╝  ██╔══██║██╔═══╝ ██╔══██╗██╔══╝     ██║   ██╔═══╝     ██║╚██╔╝██║
   ███████╗██║  ██║██║     ██║  ██║███████╗   ██║   ███████╗    ██║ ╚═╝ ██║
   ╚══════╝╚═╝  ╚═╝╚═╝     ╚═╝  ╚═╝╚══════╝   ╚═╝   ╚══════╝    ╚═╝     ╚═╝
-  Zapret2 Manager v1.5.5 | Asterlike & 1andrevich Architecture
+  Zapret2 Manager v1.5.6 | Asterlike & 1andrevich Architecture
   ───────────────────────────────────────────────────────────────────
 
   Устройство : OpenWrt Router (24.10.4, mips_24kc)
@@ -274,6 +274,8 @@ BlockCheck2 — штатный тест из пакета zapret2 (`/opt/zapret2
 - YouTube-профиль из `zapret-hosts-youtube.txt` достаёт страницу, превью и всё остальное.
 
 Стратегии адаптированы из набора [StressOzz/Zapret-Manager](https://github.com/StressOzz/Zapret-Manager) (`StrYoutube` + `StrGVideo`) под Lua-синтаксис zapret2: `--dpi-desync=multisplit` → `--lua-desync=multisplit`, `split-pos` → `pos`, `split-seqovl` → `seqovl`, fooling `ts/md5sig/badseq/badack` → `tcp_ts` / `tcp_md5` / `tcp_seq` / `tcp_ack`, `ip-id=zero` → `ip_id=zero`. Это не дословный перенос: v1 и v2 по-разному обрабатывают fake/reasm, поэтому параметры подобраны под v2. В названиях сохранены исходные метки (`gVideo1`, `gVideo4`, …), чтобы сверяться со списком StressOzz.
+
+В режимах подбора и в генераторе под названием каждой стратегии видны домены по мере проверки и их результаты. Для проверки видео выводится домен видеосервера.
 
 **Быстрый подбор YouTube-части при общем подборе (`z2m -a`)**
 

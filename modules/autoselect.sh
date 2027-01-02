@@ -64,7 +64,7 @@ catalog_measure() {
         local limit
         limit=$(probe_job_limit)
         if [ "$use" = 1 ] && [ "$limit" -gt 1 ]; then
-            ( probe_youtube_video > "$video_file" 2>/dev/null ) &
+            ( probe_youtube_video > "$video_file" ) &
             video_pid=$!
             limit=$((limit-1))
         fi
@@ -194,6 +194,7 @@ autoselect_pick_youtube_addon() {
             name="Googlevideo: $(catalog_get_name "${i}")"
             if zapret_set_opt "${opt}" "$(flowseal_keepalive_for_opt "${opt}")" >/dev/null 2>&1; then
                 tested=1
+                tui_info "Проверка ${name}"
                 video=$(probe_youtube_video)
                 vok=$(echo "${video}" | awk '{print $1 + 0}')
                 kbps=$(echo "${video}" | awk '{print $3 + 0}')
@@ -220,12 +221,13 @@ autoselect_pick_youtube_addon() {
         tui_warn "Тестирую YouTube WS с NFQWS2_PORTS_TCP_KEEPALIVE=443; на слабом роутере возможен рост нагрузки."
         for mode in ws-fake ws-disorder ws-disorder2; do
             opt=$(flowseal_with_ws "$base_opt" "$mode") || continue
+            name="YouTube WS · $(flowseal_ws_mode_label "${mode}")"
             if zapret_set_opt "${opt}" 443 >/dev/null 2>&1; then
                 tested=1
+                tui_info "Проверка ${name}"
                 video=$(probe_youtube_video)
                 vok=$(echo "${video}" | awk '{print $1 + 0}')
                 kbps=$(echo "${video}" | awk '{print $3 + 0}')
-                name="YouTube WS: $(flowseal_ws_mode_label "${mode}")"
                 printf '  %-50s — %s КБ/с%s\n' "${name}" "${kbps}" "$([ "${vok}" -eq 1 ] && echo ' (видео OK)' || echo '')"
                 if [ "${vok}" -gt "${best_ok}" ] || {
                     [ "${vok}" -eq "${best_ok}" ] && [ "${kbps}" -gt "${best_kbps}" ];
@@ -233,7 +235,7 @@ autoselect_pick_youtube_addon() {
                     best_ok="${vok}"; best_kbps="${kbps}"; best_opt="${opt}"; best_name="${name}"
                 fi
             else
-                printf '  %-50s — не применился\n' "YouTube WS: $(flowseal_ws_mode_label "${mode}")"
+                printf '  %-50s — не применился\n' "$name"
             fi
         done
     fi
@@ -258,7 +260,7 @@ autoselect_flowseal_finalists() {
         name=$(flowseal_get_name "$idx") || return 1
         base=$(flowseal_get_opt "$idx") || return 1
         for mode in off ws-fake ws-disorder ws-disorder2; do
-            printf '  #%s %s · %s — ' "$idx" "$name" "$(flowseal_ws_mode_label "$mode")"
+            printf '\n  #%s %s · %s\n' "$idx" "$name" "$(flowseal_ws_mode_label "$mode")"
             opt=$(flowseal_with_ws "$base" "$mode") || return 1
             if ! zapret_set_opt "$opt" "$(flowseal_keepalive_for_opt "$opt")"; then
                 tui_warn "Не удалось применить, пропускаю."
@@ -268,7 +270,7 @@ autoselect_flowseal_finalists() {
             read -r ok total score maximum vok kbps <<EOF
 $(catalog_measure "$hosts")
 EOF
-            printf '%s/%s, %s КБ/с\n' "$ok" "$total" "$kbps"
+            printf '  Результат — %s/%s, %s КБ/с\n' "$ok" "$total" "$kbps"
             printf '%s|%s|%s|%s|%s|%s|%s|%s\n' "$idx" "$mode" "$vok" "$score" "$((total-ok))" "$kbps" "$ok" "$total" >> "$results" || return 1
         done
     done < "$shortlist"
@@ -317,6 +319,7 @@ EOF
 
 catalog_autoselect() {
     local hosts="$1" title="$2" scope="${3:-all}" gf
+    local Z2M_SHOW_PROBE_DOMAINS=1
     tui_banner
     tui_header "${title}"
     if ! zapret_is_installed; then
@@ -379,9 +382,8 @@ catalog_autoselect() {
     while [ "${i}" -le "${total_candidates}" ]; do
         name=$(autoselect_candidate_name "${i}")
         opt=$(autoselect_build_opt "${i}")
-        printf "\r\033[K%b[..] Быстрый тест: %s [%s/%s]%b" "${YELLOW}" "${name}" "${i}" "${total_candidates}" "${NC}"
+        printf "\n%b[..] Быстрый тест · %s [%s/%s]%b\n" "${YELLOW}" "${name}" "${i}" "${total_candidates}" "${NC}"
         if [ -z "${opt}" ] || ! zapret_set_opt "${opt}" "$(flowseal_keepalive_for_opt "${opt}")"; then
-            printf "\r\033[K"
             tui_warn "${name}: не удалось применить; предыдущая конфигурация восстановлена."
             apply_failed=$((apply_failed + 1))
             i=$((i + 1))
@@ -394,14 +396,12 @@ catalog_autoselect() {
         fast_fail=$((fast_total - fast_ok))
         printf '%s|%s|%s|%s|%s|%s\n' \
             "${i}" "${name}" "${fast_ok}" "${fast_total}" "${fast_score}" "${fast_fail}" >> "${quick_file}"
-        printf "\r\033[K%b[..] Быстрый проход: %s [%s/%s] доступно%b" \
-            "${YELLOW}" "${name}" "${fast_ok}" "${fast_total}" "${NC}"
+        printf '  Доступно %s/%s\n' "$fast_ok" "$fast_total"
         i=$((i + 1))
     done
     if [ "${apply_failed}" -gt 0 ]; then
         tui_warn "${apply_failed} стратегий не применились (nfqws2 не запустился). Причина: logread | grep nfqws"
     fi
-    printf "\r\033[K"
     [ -s "${quick_file}" ] || {
         tui_error "Ни одна стратегия не применилась. Возвращаем исходную конфигурацию."
         tui_pause
@@ -424,9 +424,8 @@ catalog_autoselect() {
         [ -n "${i}" ] || continue
         name=$(autoselect_candidate_name "${i}")
         opt=$(autoselect_build_opt "${i}")
-        printf "\r\033[K%b[..] Точная проверка: %s%b" "${YELLOW}" "${name}" "${NC}"
+        printf "\n%b[..] Точная проверка · %s%b\n" "${YELLOW}" "${name}" "${NC}"
         if [ -z "${opt}" ] || ! zapret_set_opt "${opt}" "$(flowseal_keepalive_for_opt "${opt}")"; then
-            printf "\r\033[K"
             tui_warn "${name}: не удалось применить; предыдущая конфигурация восстановлена."
             apply_failed=$((apply_failed + 1))
             continue
@@ -443,7 +442,6 @@ catalog_autoselect() {
         score=$(echo "${result}" | awk '{print $3 + 0}')
         maximum=$(echo "${result}" | awk '{print $4 + 0}')
         fail=$((total - ok))
-        printf "\r\033[K"
         tui_print_result_row "${name}" "${ok}" "${fail}" "${total}"
         printf "%s|%s|%s|%s|%s|%s\n" "${i}" "${name}" "${ok}" "${total}" "${score}" "${fail}" >> "${res_file}"
         if [ "${score}" -gt "${best_score}" ] || {
@@ -538,6 +536,7 @@ catalog_autoselect() {
 
 autoselect_finish() {
     local hosts="$1" base_vok="$2"
+    tui_info "Итоговая проверка выбранной стратегии"
     local final_map_file="${map_dir}/final.log" saved_map_log="${PROBE_MAP_LOG:-}" final_map
     : > "${final_map_file}"
     PROBE_MAP_LOG="${final_map_file}"; export PROBE_MAP_LOG
